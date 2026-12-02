@@ -36,7 +36,7 @@ body {
 
 #tray {
     --lip: 34px;                  /* how much shows when closed */
-    --open: 300px;                /* set by main.js so it stops before the plate */
+    --open: 200px;                /* the tray's width: fixed, nothing changes it */
     position: fixed;
     top: 16px;
     bottom: 16px;

@@ -16,6 +16,7 @@ export function createGui({ params, status, sauce, onTrayChange = () => {}, onLi
     const pane = new Pane({ title: 'controls', container: document.getElementById('pane'), expanded: false });
     const tabs = pane.addTab({ pages: [{ title: 'kitchen' }, { title: 'look' }] });
     const kitchen = tabs.pages[0];
+    pane.kitchen = kitchen; // so mode code (js/project/) can add folders to this tab
     const look = tabs.pages[1];
 
     const light = kitchen.addFolder({ title: 'light' });

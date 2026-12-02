@@ -5,6 +5,12 @@ import {
 } from 'three/tsl';
 import { HEIGHT_SAMPLES, HEIGHT_RANGE } from './plates.js';
 
+// optional 2D height map, for plates that aren't round (e.g. an oval
+// platter). Off unless a plate provides surface2D(x, z); round plates keep
+// using the distance-from-centre table exactly as before.
+export const MAP_N = 128;     // samples per side
+export const MAP_HALF = 1.6;  // covers -1.6..1.6 around the plate's centre
+
 // Peas: thousands of little spheres simulated by a COMPUTE SHADER.
 //
 // The positions and velocities live in GPU memory (instancedArray).
@@ -61,7 +67,20 @@ export class Peas {
             // player has tipped it: height change per unit of x and z
             plateCenter: uniform(new THREE.Vector3()),
             tiltSlope: uniform(new THREE.Vector2()),
+            useMap: uniform(0), // 1 while a plate with a 2D height map is out (for reading only)
         };
+
+        // the 2D height map (only read when useMap is on)
+        this.heightMap = instancedArray(MAP_N * MAP_N, 'float');
+        const mapH = Fn(([rel]) => {
+            const g = clamp(rel.div(MAP_HALF * 2).add(0.5), 0, 1).mul(MAP_N - 1);
+            const x0 = int(g.x.floor()), z0 = int(g.y.floor());
+            const x1 = min(x0.add(1), int(MAP_N - 1)), z1 = min(z0.add(1), int(MAP_N - 1));
+            const at = (ix, iz) => this.heightMap.element(iz.mul(MAP_N).add(ix));
+            const fx = g.x.fract(), fz = g.y.fract();
+            return mix(mix(at(x0, z0), at(x1, z0), fx), mix(at(x0, z1), at(x1, z1), fx), fz);
+        });
+        const MAP_STEP = (MAP_HALF * 2) / (MAP_N - 1);
 
         // surface height at distance r from the centre (0 = table)
         const STEP = HEIGHT_RANGE / (HEIGHT_SAMPLES - 1);
@@ -75,16 +94,23 @@ export class Peas {
         // surface height at world position xz: the (tilted) plate where it
         // is, the table (0) everywhere else
         const C = u.plateCenter;
-        const surfaceAt = Fn(([xz]) => {
+        // MAP = false builds the original round-plate version exactly as it
+        // always was; MAP = true reads the 2D height map instead
+        const makeSurfaceAt = (MAP) => Fn(([xz]) => {
             const rel = xz.sub(C.xz);
-            const h = surface(length(rel));
+            const h = MAP ? mapH(rel) : surface(length(rel));
             return select(h.greaterThan(0.0005), max(h.add(C.y).add(dot(u.tiltSlope, rel)), 0), float(0));
         });
 
         const id = float(instanceIndex);
         const TABLE_EDGE = 3.2; // peas can't roll further than this
 
-        this.update = Fn(() => {
+        // the physics is compiled twice: once for round plates (unchanged,
+        // so the mini game behaves bit-for-bit as before) and once for plates
+        // with a 2D height map. setPlate picks which one runs.
+        const buildUpdate = (MAP) => {
+        const surfaceAt = makeSurfaceAt(MAP);
+        return Fn(() => {
             const p = this.pos.element(instanceIndex);
             const v = this.vel.element(instanceIndex);
             const coat = this.coat.element(instanceIndex);
@@ -111,10 +137,22 @@ export class Peas {
                 const r = length(rel);
                 const dir = rel.div(max(r, 0.0001));
                 const ground = surfaceAt(P.xz).add(rest);
-                const slope = surface(r.add(STEP)).sub(surface(max(r.sub(STEP), 0))).div(STEP * 2);
-                const onPlate = surface(r).greaterThan(0.0005);
+                let onPlate, curve;
+                if (MAP) {
+                    // 2D map: the slope in x and in z, measured from the map
+                    const ex = vec2(MAP_STEP, 0), ez = vec2(0, MAP_STEP);
+                    curve = vec2(
+                        mapH(rel.add(ex)).sub(mapH(rel.sub(ex))),
+                        mapH(rel.add(ez)).sub(mapH(rel.sub(ez))),
+                    ).div(MAP_STEP * 2);
+                    onPlate = mapH(rel).greaterThan(0.0005);
+                } else {
+                    const slope = surface(r.add(STEP)).sub(surface(max(r.sub(STEP), 0))).div(STEP * 2);
+                    onPlate = surface(r).greaterThan(0.0005);
+                    curve = dir.mul(slope);
+                }
                 // which way is downhill: the plate's own curve, plus the tilt
-                const grad = dir.mul(slope).add(select(onPlate, u.tiltSlope, vec2(0)));
+                const grad = curve.add(select(onPlate, u.tiltSlope, vec2(0)));
                 const grounded = P.y.lessThanEqual(ground.add(0.004)).and(v.w.greaterThan(0.5));
 
                 const acc = vec2(0).toVar();
@@ -222,6 +260,10 @@ export class Peas {
                 v.assign(vec4(V, onGround));
             });
         })().compute(count);
+        };
+        this.updateRound = buildUpdate(false);
+        this.updateMap = buildUpdate(true);
+        this.update = this.updateRound;
 
         this.clear = Fn(() => {
             this.pos.element(instanceIndex).assign(vec4(0));
@@ -254,9 +296,27 @@ export class Peas {
         this.mesh.geometry = geometry;
     }
 
-    // copy the plate's measured surface into the shader
+    // copy the plate's measured surface into the shader. A plate with a
+    // surface2D(x, z) function (not round) also fills the 2D height map.
+    // (round plates don't have one, so for them nothing changes)
     setPlate(plate) {
         for (let i = 0; i < HEIGHT_SAMPLES; i++) this.heights[i] = plate.heights[i];
+        if (typeof plate.surface2D === 'function') {
+            const map = this.heightMap.value.array;
+            for (let iz = 0; iz < MAP_N; iz++) {
+                for (let ix = 0; ix < MAP_N; ix++) {
+                    const x = (ix / (MAP_N - 1) - 0.5) * MAP_HALF * 2;
+                    const z = (iz / (MAP_N - 1) - 0.5) * MAP_HALF * 2;
+                    map[iz * MAP_N + ix] = plate.surface2D(x, z);
+                }
+            }
+            this.heightMap.value.needsUpdate = true;
+            this.u.useMap.value = 1;
+            this.update = this.updateMap;
+        } else {
+            this.u.useMap.value = 0;
+            this.update = this.updateRound; // the original physics, untouched
+        }
     }
 
     // queue `n` new peas at (x, z); they appear on the next step()

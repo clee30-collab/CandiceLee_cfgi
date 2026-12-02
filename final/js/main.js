@@ -87,10 +87,16 @@ const parallax = new Parallax(camera, { target: new THREE.Vector3(0, 0, 0), dist
 // still showing the utensils on the right, whatever shape the window is
 // (params.view.plateSize = how much of the screen's height the plate fills)
 const RIGHT_EDGE = 1.93;    // the utensils reach this far right of the plate's centre
+// (a non-round plate, like the project's oval platter, reports its size as
+// plate.extent; round plates don't, and use 1 exactly as before)
+let plate = null; // the plate on the table (set by setPlate below)
+const plateExtent = () => plate?.extent ?? { x: 1, z: 1 };
+// utensils shift right if the plate is longer than the round ones
+const utensilShift = () => plateExtent().x - 1;
 function fitCamera() {
     const halfFov = THREE.MathUtils.degToRad(camera.fov / 2);
-    const forHeight = 1 / (params.view.plateSize * Math.tan(halfFov));  // plate radius is 1
-    const forWidth = RIGHT_EDGE / (Math.tan(halfFov) * camera.aspect);  // keep utensils on screen
+    const forHeight = plateExtent().z / (params.view.plateSize * Math.tan(halfFov));  // plate radius is 1
+    const forWidth = (RIGHT_EDGE + utensilShift()) / (Math.tan(halfFov) * camera.aspect);  // keep utensils on screen
     parallax.base.radius = Math.max(forHeight, forWidth);
 }
 fitCamera();
@@ -158,7 +164,7 @@ function resetTilt() {
 // copy the panel's "plate material" settings onto the current plate
 // (only its own built-in ceramic: a material made in Blender is kept as is)
 function applyPlateMaterial() {
-    if (!plate) return;
+    if (!plate || !plate.bodyMat || !params.plates[plate.type]) return; // (e.g. the steel platter has its own metal)
     const s = params.plates[plate.type];
     const m = plate.bodyMat;
     m.color.set(s.color);
@@ -261,7 +267,6 @@ const sauce = new SaucePainter();
 const peas = new Peas(4000);
 scene.add(peas.mesh);
 
-let plate = null;
 const intro = new PlatePrint(); // the instructions printed on the plate at the start
 const used = new Set(); // what's on the plate, for the gallery caption
 
@@ -275,9 +280,13 @@ if (models.pea) {
     if (pea) peas.setGeometry(pea.geometry);
 }
 
+// extra plates a mode can add (game.addPlate). None by default.
+const customPlates = {};
+
 function setPlate(type) {
+    const oldExtent = plateExtent();
     if (plate) { scene.remove(plate.group); plate.dispose(); }
-    plate = buildPlate(type, sauce, models[type]?.clone());
+    plate = customPlates[type] ? customPlates[type](sauce) : buildPlate(type, sauce, models[type]?.clone());
     scene.add(plate.group);
     if (intro.running) intro.attach(plate); // keep the print on whichever plate is out
     if (plate.holePatched && !badge.textContent.includes('hole')) {
@@ -287,6 +296,30 @@ function setPlate(type) {
     peas.setPlate(plate);
     peas.reset(renderer);
     used.clear();
+    // a different-sized plate (e.g. the oval platter): re-frame the view
+    const e = plateExtent();
+    if (e.x !== oldExtent.x || e.z !== oldExtent.z) { fitCamera(); if (typeof fitTray === 'function') fitTray(); }
+}
+
+// a mode can add its own plate: a tray button + a build function that
+// returns the same kind of object as plates.js's buildPlate
+function addPlate(type, label, build) {
+    customPlates[type] = build;
+    // a plate that already has a button (e.g. 'paper'): its button now
+    // builds this version instead, no second button
+    const existing = document.querySelector(`[data-plate="${type}"]`);
+    if (existing) { if (plate?.type === type) setPlate(type); return existing; }
+    const btn = document.createElement('button');
+    btn.dataset.plate = type;
+    btn.textContent = label;
+    btn.addEventListener('click', () => {
+        setPlate(type);
+        press('[data-plate]', btn);
+        flow.send('pickPlate');
+    });
+    document.querySelector('[data-step="plate"] .slots').appendChild(btn);
+    updateUI();
+    return btn;
 }
 
 // ------------------------------------------------------------------
@@ -448,11 +481,7 @@ const restCam = new THREE.PerspectiveCamera();
 function fitTray() {
     restCam.copy(camera);
     parallax.restPose(restCam);
-    const r = plate ? plate.radius : 1;
-    const edge = new THREE.Vector3(-r - 0.06, 0.1, 0).project(restCam);
-    const px = (edge.x * 0.5 + 0.5) * window.innerWidth;
-    const width = THREE.MathUtils.clamp(px - 16 - 16, 180, 340);
-    tray.style.setProperty('--open', `${width}px`);
+    // (the tray's width is fixed in style.css, --open: it never changes)
 }
 
 // ------------------------------------------------------------------
@@ -686,6 +715,7 @@ function updateCards(dt) {
             groundY = 0;
         } else {
             tmp.copy(REST[type].pos);
+            tmp.x += utensilShift(); // beside a longer plate, move over
         }
         card.position.lerp(tmp, 1 - Math.exp(-(held ? 18 : 10) * dt));
         card.rotation.y = THREE.MathUtils.lerp(card.rotation.y, rotY, 1 - Math.exp(-6 * dt));
@@ -802,6 +832,9 @@ const game = {
     cards, pointer, hand, intro, table, look, parallax,
     get plate() { return plate; },
     setPlate,
+    addPlate,
+    get plateExtent() { return plateExtent(); },
+    fitCamera,
     resetTilt,
     filterKey,
     onFrame: (fn) => frameHooks.push(fn),

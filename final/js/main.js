@@ -378,6 +378,26 @@ for (const type of UTENSILS) {
 // what the player is holding
 const hand = { kind: null, id: null, color: null };
 
+// OPT-IN: a mode can take over what a held utensil does (the project
+// does: fork picks up, spoon scoops, knife slices). While `custom` is on,
+// the shared push/sauce-groove code is skipped, the held utensil's 3D model
+// stays hidden (the mode draws its own cursor), and clicks go to down/up.
+// Off by default, so the mini game works exactly as before.
+const utensilHook = { custom: false, down: null, up: null };
+
+// OPT-IN: add another utensil to the table (a mode's own model)
+function addUtensil(type, object, rest) {
+    if (UTENSILS.includes(type)) return;
+    REST[type] = rest;
+    UTENSILS.push(type);
+    cards[type] = object;
+    object.userData.shadow = null;
+    object.position.copy(rest.pos);
+    object.rotation.y = rest.rotY;
+    object.traverse((o) => { o.userData.utensil = type; });
+    scene.add(object);
+}
+
 // ------------------------------------------------------------------
 // STATE MACHINE 1: game flow  plate > food > utensil > play > served
 // ------------------------------------------------------------------
@@ -583,15 +603,21 @@ canvas.addEventListener('pointerdown', (e) => {
     const t = utensilUnderPointer();
     if (t) { takeUtensil(t); return; }
     // clicking the table to the right of the plate puts the utensil back
-    if (hand.kind === 'utensil' && pointer.hit?.object === table && pointer.hit.point.x > (plate?.radius ?? 1) + 0.2) {
+    // (not in a mode with its own utensils: there the utensils work on the
+    // table too, and the mode decides how to put one back)
+    if (!utensilHook.custom && hand.kind === 'utensil' && pointer.hit?.object === table && pointer.hit.point.x > (plate?.radius ?? 1) + 0.2) {
         putDownUtensil();
         return;
     }
     pointer.down = true;
     try { canvas.setPointerCapture(e.pointerId); } catch { /* not a real pointer */ }
     pointer.lastUV = null;
+    if (utensilHook.custom && hand.kind === 'utensil') utensilHook.down?.(e);
 });
-canvas.addEventListener('pointerup', () => { pointer.down = false; pointer.lastUV = null; });
+canvas.addEventListener('pointerup', (e) => {
+    pointer.down = false; pointer.lastUV = null;
+    if (utensilHook.custom && hand.kind === 'utensil') utensilHook.up?.(e);
+});
 canvas.addEventListener('pointerleave', () => { pointer.inside = false; });
 
 const worldToUV = (r) => r / (2 * plate.radius); // world radius -> sauce-layer uv radius
@@ -612,7 +638,7 @@ function interact(dt) {
     pointer.hit = hit;
 
     // hover feedback: grab cursor over a utensil you can pick up
-    canvas.style.cursor = hand.kind === 'utensil' ? 'grabbing' : (utensilUnderPointer() ? 'grab' : '');
+    canvas.style.cursor = hand.kind === 'utensil' ? (utensilHook.custom ? 'none' : 'grabbing') : (utensilUnderPointer() ? 'grab' : '');
 
     // utensil speed (for flicking food), smoothed
     if (hit) {
@@ -658,7 +684,7 @@ function interact(dt) {
         used.add(hand.color);
     }
 
-    if (hand.kind === 'utensil') {
+    if (hand.kind === 'utensil' && !utensilHook.custom) {
         const { push, pushRadius } = params.peas;
         const tool = {
             //          push strength   push radius        what it does to sauce
@@ -698,7 +724,10 @@ function updateCards(dt) {
     for (const type of UTENSILS) {
         const card = cards[type];
         const shadow = card.userData.shadow;
-        const held = hand.kind === 'utensil' && hand.id === type && flow.state !== 'served';
+        let held = hand.kind === 'utensil' && hand.id === type && flow.state !== 'served';
+        // a mode with its own utensil cursor: the model leaves the table while held
+        card.visible = !(held && utensilHook.custom);
+        if (!card.visible) held = false;
         let groundY = REST[type].pos.y - 0.01;
         let rotY = REST[type].rotY;
 
@@ -830,6 +859,7 @@ createMetalTray(tray, HDRI_URL, params.tray, params.light, params.steel, params.
 const game = {
     MODE, THREE, scene, camera, renderer, params, status, flow, mood, peas, sauce, pane,
     cards, pointer, hand, intro, table, look, parallax,
+    utensils: utensilHook, addUtensil, putDownUtensil,
     get plate() { return plate; },
     setPlate,
     addPlate,

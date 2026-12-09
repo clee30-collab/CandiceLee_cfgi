@@ -16,6 +16,7 @@
 // Every number is a slider in the panel (kitchen tab -> "paper plate").
 // ------------------------------------------------------------------
 import * as THREE from 'three/webgpu';
+import { topHeightMap } from './heightmap.js';
 
 export const PAPER = {
     wellRadius: 0.626,
@@ -37,6 +38,15 @@ export const PAPER = {
     creaseSoften: 1,
     color: "#f6f4ef",
     roughness: 0.92,
+};
+
+// the fork and spoon turn into white plastic cutlery while the paper
+// plate is out (sliders: kitchen tab -> paper plate -> plastic cutlery)
+export const PLASTIC = {
+    color: '#f3f2ee',
+    roughness: 0.38,
+    gloss: 0.35,        // a thin shiny layer, like moulded plastic
+    sheen: 0.2,         // the soft milky edge glow of white plastic
 };
 
 const PHOTO_URL = 'assets/project/paperplate.jpg';
@@ -67,6 +77,15 @@ const pleatAt = (p, r, t) => p.pleatDepth * Math.sin(p.pleats * t) * smooth(p.we
 const colorCanvas = document.createElement('canvas');
 const normalCanvas = document.createElement('canvas');
 colorCanvas.width = colorCanvas.height = normalCanvas.width = normalCanvas.height = N;
+// paint them plain right away (white paper, flat creases): a canvas nobody has
+// drawn on yet can't be sent to the GPU, so the plate would error if it showed
+// before the photo finished loading
+{
+    const cg = colorCanvas.getContext('2d', { willReadFrequently: true });
+    cg.fillStyle = '#fff'; cg.fillRect(0, 0, N, N);
+    const ng = normalCanvas.getContext('2d');
+    ng.fillStyle = 'rgb(128,128,255)'; ng.fillRect(0, 0, N, N);
+}
 const colorTex = new THREE.CanvasTexture(colorCanvas);
 colorTex.colorSpace = THREE.SRGBColorSpace;
 const normalTex = new THREE.CanvasTexture(normalCanvas);
@@ -243,6 +262,8 @@ export function buildPaperPlate(sauce, p = PAPER) {
     group.add(contact);
 
     // the see-through sauce layer, hugging the top (pleats and all)
+    // the real top surface (pleats, wobbly edge), measured for the physics
+    const surface2D = topHeightMap(top);
     const decalGeo = top.clone();
     decalGeo.translate(0, 0.003, 0);
     const decalMat = new THREE.MeshStandardMaterial({
@@ -267,6 +288,7 @@ export function buildPaperPlate(sauce, p = PAPER) {
         heights,
         radius: reach,
         extent: { x: 1, z: 1 }, // frame the view like the other round plates
+        surface2D, // peas + noodles follow the exact pleated shape
         heightAt: (r) => paperProfile(p, r),
         dispose() {
             top.dispose(); paper.dispose();

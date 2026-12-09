@@ -3,9 +3,12 @@
 //
 // How a noodle works (a "rope" simulation, verlet + constraints):
 //   - each noodle is a chain of POINTS (beads on a string)
-//   - pass 1 (one GPU thread per point): gravity, sliding downhill, the
-//     utensil pushing/dragging, landing on the plate or table with
-//     friction, bumping into other noodles, picking up sauce
+//   - pass 1 (one GPU thread per point): gravity, sliding downhill,
+//     landing on the plate or table with friction, bumping into other
+//     noodles, picking up sauce. A point held by the fork or spoon is
+//     pinned to the cursor instead (the rest of the noodle hangs off it)
+//   - a noodle can be CUT (knife, or the spoon's edge): the link between
+//     two points breaks, and each piece carries on as its own noodle
 //   - pass 2 (one GPU thread per noodle): walk along the chain a few
 //     times pulling neighbours back to the right spacing (so it doesn't
 //     stretch) and stopping any joint from bending past the BEND LIMIT
@@ -20,44 +23,62 @@ import * as THREE from 'three/webgpu';
 import {
     Fn, If, Loop, instancedArray, instanceIndex, uniform, uniformArray, vec2, vec3, vec4, float, int,
     hash, length, max, min, mix, clamp, select, dot, cross, normalize, cos, sin, abs,
-    positionLocal, attribute, varying, cameraViewMatrix,
+    attribute, varying, cameraViewMatrix,
 } from 'three/tsl';
-import { HEIGHT_SAMPLES, HEIGHT_RANGE } from '../plates.js';
-import { MAP_N, MAP_HALF } from '../peas.js';
 
 export const NOODLES = {
-    length: 1.257,
-    thickness: 0.018,
-    bendLimit: 60,
-    stiffness: 0.04,
+    length: 1.8,
+    thickness: 0.03,
+    bendLimit: 30,
+    stiffness: 0.06,
     gravity: 20,
     friction: 0.424,
     airDrag: 0,
     iterations: 6,
     substeps: 2,
     collide: true,
+    clearance: 0.004,    // extra gap between noodles and the plate (bigger = never touches)
     dropRate: 4,
     color: "#ecd08a",
     roughness: 1,
+    shade: 0.5,          // how much darker a noodle gets under other noodles (0 = off)
+    tint: 0.7,           // how strongly sauce colours a noodle (0 = not at all, 1 = fully)
+    fill: 0.12,          // soft light that lifts the darkest parts (less harsh contrast)
+    selfShadow: false,   // noodles cast sharp shadows onto each other (high contrast)
+    wave: 1,             // how wavy a dropped noodle is (0 = straight)
+    minPiece: 3,         // the smallest piece a knife or spoon can cut off (points; 3 = about 2 links long)
+    still: 0.12,         // a resting noodle slower than this just stops (no jiggling); 0 = off
+    maxPop: 0.002,       // the most speed a push from below can give (per step). When rice or
+                         // jello appears under a noodle, it's lifted onto it, not launched
 };
 
 const MAX = 64;  // noodles at most (the oldest gets reused)
-const PTS = 32;  // points per noodle
-const SIDES = 8; // tube roundness
+// low poly: few points and few sides. The shading is smooth (normals point
+// straight out of a round tube), so it still reads as a round noodle; only
+// the outline is a little faceted. Raise SIDES / SUB for rounder, PTS for
+// floppier (all cost more).
+const PTS = 24;  // points per noodle (physics). Fewer = cheaper and steadier
+const SUB = 3;   // drawn rings per physics segment: a smooth curve through the points
+const SIDES = 6; // tube roundness (6 = hexagon outline, smooth shading)
 const TABLE_EDGE = 3.2;
 
 export class Noodles {
-    constructor(peas) {
+    constructor(peas, guard) {
         const N = MAX * PTS;
         this.pos = instancedArray(N, 'vec4');  // xyz, w = alive
         this.prev = instancedArray(N, 'vec4'); // last step's xyz (verlet velocity)
         this.coat = instancedArray(N, 'vec4'); // sauce: rgb + amount
+        this.box = instancedArray(MAX * 2, 'vec4'); // each noodle's bounding box (min, max), so points only check noodles nearby
+        this.cover = instancedArray(N, 'float'); // how much noodle lies on top of this point (for shading)
+        this.link = instancedArray(N, 'float');  // 1 = joined to the next point, 0 = cut there
+        this.hold = instancedArray(N, 'vec4');   // w = 1: held by the fork/spoon, xyz = where, from the cursor
         this.next = 0;
         this.active = false;
 
         const P0 = NOODLES;
         const u = this.u = {
             dt: uniform(1 / 120),
+            dtRatio: uniform(1), // this step's length / the last step's (keeps motion right when the frame rate changes)
             seg: uniform(P0.length / (PTS - 1)),
             radius: uniform(P0.thickness),
             minBend: uniform(0),
@@ -65,40 +86,37 @@ export class Noodles {
             gravity: uniform(P0.gravity),
             friction: uniform(P0.friction),
             airDrag: uniform(P0.airDrag),
+            maxPop: uniform(P0.maxPop ?? 0.002),
             iterations: uniform(P0.iterations, 'int'),
             collide: uniform(1),
+            clearance: uniform(0.004), // extra gap kept between a noodle and the plate
             calm: uniform(0), // 0 = moving freely, 1 = settling to a stop (set by the rest system)
             spawnStart: uniform(0, 'int'), spawnEnd: uniform(0, 'int'),
             spawnPos: uniform(new THREE.Vector3()), seed: uniform(0),
             color: uniform(new THREE.Color(P0.color)),
+            shade: uniform(P0.shade),
+            fill: uniform(P0.fill),
+            tint: uniform(P0.tint),
+            wave: uniform(P0.wave),
+            still: uniform(P0.still),
+            minPiece: uniform(P0.minPiece, 'int'),
+            holdAt: uniform(new THREE.Vector3()), // the cursor's point in the air (fork tip / spoon bowl)
+            cutA: uniform(new THREE.Vector2()), cutB: uniform(new THREE.Vector2()), // knife stroke (x, z)
         };
         this.apply(P0);
 
-        // ---- the ground: same surface the peas use (plate, tilt, table) ----
-        this.heights = new Array(HEIGHT_SAMPLES).fill(0);
-        const H = uniformArray(this.heights, 'float');
+        // ---- the ground: js/project/plateguard.js keeps noodles out of
+        // the plate (the real mesh, tilted exactly, the tube's thickness) ----
+        this.guard = guard;
         const pu = peas.u;
-        const C = pu.plateCenter;
-        const STEP = HEIGHT_RANGE / (HEIGHT_SAMPLES - 1);
-        const roundH = Fn(([r]) => {
-            const t = clamp(r.div(HEIGHT_RANGE), 0, 1).mul(HEIGHT_SAMPLES - 1);
-            const i0 = int(t.floor());
-            const i1 = min(i0.add(1), int(HEIGHT_SAMPLES - 1));
-            return mix(H.element(i0), H.element(i1), t.fract());
-        });
-        const mapH = Fn(([rel]) => {
-            const g = clamp(rel.div(MAP_HALF * 2).add(0.5), 0, 1).mul(MAP_N - 1);
-            const x0 = int(g.x.floor()), z0 = int(g.y.floor());
-            const x1 = min(x0.add(1), int(MAP_N - 1)), z1 = min(z0.add(1), int(MAP_N - 1));
-            const at = (ix, iz) => peas.heightMap.element(iz.mul(MAP_N).add(ix));
-            const fx = g.x.fract(), fz = g.y.fract();
-            return mix(mix(at(x0, z0), at(x1, z0), fx), mix(at(x0, z1), at(x1, z1), fx), fz);
-        });
-        const surfaceAt = Fn(([xz]) => {
-            const rel = xz.sub(C.xz);
-            const h = select(pu.useMap.greaterThan(0.5), mapH(rel), roundH(length(rel)));
-            return select(h.greaterThan(0.0005), max(h.add(C.y).add(dot(pu.tiltSlope, rel)), 0), float(0));
-        });
+        const linked = (k) => this.link.element(k).greaterThan(0.5);
+        const held = (k) => this.hold.element(k).w.greaterThan(0.5);
+        const keepOut = (P) => guard.keepOut(P, u.radius.add(u.clearance));
+        // the part of a push beyond maxPop (moved without giving it speed)
+        const carry = (push) => {
+            const l = length(push);
+            return push.mul(max(float(0), float(1).sub(u.maxPop.div(max(l, 1e-6)))));
+        };
 
         // ---- pass 1: every point moves on its own ----
         const pointPass = Fn(() => {
@@ -110,89 +128,123 @@ export class Noodles {
             const c = this.coat.element(idx);
             const fi = float(i), fn = float(n);
 
-            // spawn: a loose coil dropped from above the pointer, like
-            // spaghetti sliding off a fork
+            // spawn: a long, loosely wandering strand dropped from above the
+            // pointer. Its heading drifts along two random waves (a slow
+            // sweep + a smaller wiggle), so no two look alike and none look
+            // like a perfect geometric coil. Each point walks the strand up
+            // to itself, then it's centred on the pointer.
             If(n.greaterThanEqual(u.spawnStart).and(n.lessThan(u.spawnEnd)), () => {
-                const R = hash(fn.add(u.seed)).mul(0.12).add(0.12);
-                const a0 = hash(fn.add(u.seed).add(3.1)).mul(6.283);
-                const a = a0.add(fi.mul(u.seg).div(R));
-                const lean = vec2(hash(fn.add(u.seed).add(7.7)), hash(fn.add(u.seed).add(9.3))).sub(0.5).mul(0.3);
-                const xz = u.spawnPos.xz.add(vec2(cos(a), sin(a)).mul(R)).add(lean.mul(fi.div(PTS)));
-                const y = u.spawnPos.y.add(0.15).add(fi.mul(0.012));
+                const sd = fn.add(u.seed);
+                const a0 = hash(sd.add(3.1)).mul(6.283);
+                const f1 = hash(sd.add(1.7)).mul(3).add(2.5), p1 = hash(sd.add(2.3)).mul(6.283);
+                const f2 = hash(sd.add(5.9)).mul(5).add(7), p2 = hash(sd.add(6.1)).mul(6.283);
+                const amp1 = hash(sd.add(8.2)).mul(0.5).add(0.6).mul(u.wave);
+                const amp2 = hash(sd.add(4.4)).mul(0.2).add(0.2).mul(u.wave);
+                const heading = (k) => {
+                    const s0 = float(k).mul(u.seg);
+                    return a0.add(sin(s0.mul(f1).add(p1)).mul(amp1)).add(sin(s0.mul(f2).add(p2)).mul(amp2));
+                };
+                const walk = vec2(0).toVar();
+                Loop({ start: int(0), end: i, type: 'int', name: 'walkStep' }, ({ walkStep: k }) => {
+                    const h = heading(k);
+                    walk.addAssign(vec2(cos(h), sin(h)).mul(u.seg));
+                });
+                const mid = vec2(0).toVar();
+                Loop({ start: int(0), end: int(PTS / 2), type: 'int', name: 'midStep' }, ({ midStep: k }) => {
+                    const h = heading(k);
+                    mid.addAssign(vec2(cos(h), sin(h)).mul(u.seg));
+                });
+                const xz = u.spawnPos.xz.add(walk.sub(mid).mul(0.8)); // (0.8: lands a little bunched up)
+                const y = u.spawnPos.y.add(0.12).add(sin(fi.mul(0.4).add(p1)).mul(0.03));
                 p.assign(vec4(xz.x, y, xz.y, 1));
                 q.assign(vec4(xz.x, y, xz.y, 0));
                 c.assign(vec4(0));
+                this.cover.element(idx).assign(0);
+                this.link.element(idx).assign(select(i.lessThan(PTS - 1), float(1), float(0)));
             });
 
-            If(p.w.greaterThan(0.5), () => {
+            // held by the fork or spoon: pinned to the cursor, nothing else
+            If(p.w.greaterThan(0.5).and(held(idx)), () => {
+                const H = u.holdAt.add(this.hold.element(idx).xyz);
+                p.assign(vec4(H, 1));
+                q.assign(vec4(H, 0));
+            }).ElseIf(p.w.greaterThan(0.5), () => {
                 const P = p.xyz.toVar();
-                const V = P.sub(q.xyz).mul(float(1).sub(u.airDrag)).mul(float(1).sub(u.calm.mul(0.35))).toVar();
+                const V = P.sub(q.xyz).mul(u.dtRatio).mul(float(1).sub(u.airDrag)).mul(float(1).sub(u.calm.mul(0.35))).toVar();
                 const r = u.radius;
                 const dt2 = u.dt.mul(u.dt);
-                const ground = surfaceAt(P.xz).add(r);
-                const onGround = P.y.lessThanEqual(ground.add(0.004));
+                const touching = q.w.greaterThan(0.5); // it was resting on something last step
 
+                // gravity (sliding downhill happens by itself: the surface
+                // pushes back along its slope, gravity keeps the rest)
                 V.y.subAssign(u.gravity.mul(dt2));
-                // sliding downhill (the plate's curve + the tilt)
-                If(onGround, () => {
-                    const e = 0.02;
-                    const grad = vec2(
-                        surfaceAt(P.xz.add(vec2(e, 0))).sub(surfaceAt(P.xz.sub(vec2(e, 0)))),
-                        surfaceAt(P.xz.add(vec2(0, e))).sub(surfaceAt(P.xz.sub(vec2(0, e)))),
-                    ).div(e * 2);
-                    V.xz.subAssign(grad.mul(u.gravity).mul(dt2).mul(0.6));
-                });
-
-                // the utensil (same push/drag the peas get)
-                const d = P.xz.sub(pu.pointer);
-                const dist = length(d);
-                If(pu.pushOn.greaterThan(0.5).and(dist.lessThan(pu.pushR)), () => {
-                    const falloff = float(1).sub(dist.div(pu.pushR));
-                    V.xz.addAssign(d.div(max(dist, 0.0001)).mul(pu.push).mul(falloff).mul(dt2));
-                    V.xz.assign(mix(V.xz, pu.pointerVel.mul(u.dt), clamp(pu.drag.mul(u.dt).mul(falloff), 0, 1)));
-                    If(pu.eraseOn.greaterThan(0.5), () => { p.w.assign(0); });
-                });
 
                 // sauce painted over a noodle coats it
                 If(pu.paintOn.greaterThan(0.5).and(length(P.xz.sub(pu.paintPos)).lessThan(pu.paintR)), () => {
                     const amount = select(c.w.lessThan(0.01), float(1), float(0.35));
-                    c.assign(vec4(mix(c.xyz, vec3(pu.paintColor), amount), min(c.w.add(0.25), 1)));
+                    const was = clamp(c, vec4(0), vec4(1)); // (never let a bad value build up)
+                    c.assign(vec4(mix(was.xyz, clamp(vec3(pu.paintColor), 0, 1), amount), min(was.w.add(0.25), 1)));
                 });
 
-                // other noodles: push apart (skipping this noodle's close neighbours)
+                // other noodles: push apart (skipping this noodle's close
+                // neighbours), and, in the same loop, measure how much noodle
+                // lies on top of this point (the shading uses it: a noodle
+                // underneath another loses its light and its shine)
+                const covered = float(0).toVar();
                 If(u.collide.greaterThan(0.5), () => {
                     const minD = r.mul(2);
-                    Loop({ start: int(0), end: int(MAX * PTS), type: 'int' }, ({ i: j }) => {
-                        const o = this.pos.element(j);
-                        const sameNear = j.div(PTS).equal(n).and(abs(j.mod(PTS).sub(i)).lessThan(3));
-                        If(o.w.greaterThan(0.5).and(sameNear.not()), () => {
-                            const dd = P.sub(o.xyz);
-                            const dl = length(dd);
-                            If(dl.lessThan(minD).and(dl.greaterThan(0.00001)), () => {
-                                P.addAssign(dd.div(dl).mul(minD.sub(dl).mul(0.5)));
+                    const near = r.mul(3.5);
+                    // only noodles whose box is near this point (a pile is
+                    // checked properly, the far side of the plate is skipped)
+                    Loop({ start: int(0), end: int(MAX), type: 'int', name: 'other' }, ({ other: m }) => {
+                        const lo = this.box.element(m.mul(2)).xyz.sub(near);
+                        const hi = this.box.element(m.mul(2).add(1)).xyz.add(near);
+                        const inside = P.x.greaterThan(lo.x).and(P.x.lessThan(hi.x))
+                            .and(P.y.greaterThan(lo.y)).and(P.y.lessThan(hi.y))
+                            .and(P.z.greaterThan(lo.z)).and(P.z.lessThan(hi.z));
+                        If(inside, () => {
+                            Loop({ start: m.mul(PTS), end: m.mul(PTS).add(PTS), type: 'int', name: 'pt' }, ({ pt: j }) => {
+                                const o = this.pos.element(j);
+                                // (its own neighbours along the chain don't count; after a cut
+                                // they're separate pieces, but still close by)
+                                const sameNear = j.div(PTS).equal(n).and(abs(j.mod(PTS).sub(i)).lessThan(3));
+                                If(o.w.greaterThan(0.5).and(sameNear.not()), () => {
+                                    const dd = P.sub(o.xyz);
+                                    const dl = length(dd);
+                                    If(dl.lessThan(minD).and(dl.greaterThan(0.00001)), () => {
+                                        P.addAssign(dd.div(dl).mul(minD.sub(dl).mul(0.5)));
+                                    });
+                                    If(dl.lessThan(near).and(j.div(PTS).notEqual(n)), () => {
+                                        const above = clamp(o.y.sub(P.y).div(r.mul(1.5)), 0, 1);
+                                        covered.addAssign(float(1).sub(dl.div(near)).mul(above));
+                                    });
+                                });
                             });
                         });
                     });
                 });
 
+                const cv = this.cover.element(idx);
+                cv.assign(mix(cv, min(covered, 3), 0.3)); // smoothed, so shading doesn't flicker
+
+                // friction: resting on something slows its sliding
+                If(touching, () => { V.assign(V.mul(float(1).sub(u.friction))); });
+                // stillness: a resting point that's barely moving stops dead,
+                // so a pile doesn't shiver from tiny pushes back and forth
+                If(touching.and(length(V).lessThan(u.still.mul(u.dt))), () => { V.assign(vec3(0)); });
                 const NP = P.add(V).toVar();
-                // walls: the plate's edge seen from the table blocks sideways moves
-                const g2 = surfaceAt(NP.xz).add(r).toVar();
-                If(g2.sub(P.y).greaterThan(max(r.mul(2), length(V.xz).mul(1.6))), () => {
-                    NP.xz.assign(P.xz);
-                    g2.assign(ground);
-                });
-                // land on the surface, with friction
-                If(NP.y.lessThan(g2), () => {
-                    NP.y.assign(g2);
-                    NP.xz.assign(P.xz.add(NP.xz.sub(P.xz).mul(float(1).sub(u.friction))));
-                });
                 // stay on the table
                 const rn = length(NP.xz);
                 If(rn.greaterThan(TABLE_EDGE), () => { NP.xz.assign(NP.xz.div(rn).mul(TABLE_EDGE)); });
+                // never inside the plate or the table
+                const safe = keepOut(NP);
 
-                q.assign(vec4(P, 0));
-                p.assign(vec4(NP, p.w));
+                // the push out becomes speed (that's how it bounces off the
+                // plate), but only up to maxPop: if the ground suddenly rose
+                // under it (rice or jello put on top of it), the rest of the
+                // push just lifts it, so it rides up instead of flying off
+                q.assign(vec4(P.add(carry(safe.xyz.sub(NP))), safe.w));
+                p.assign(vec4(safe.xyz, p.w));
             });
         });
         this.pointPass = pointPass().compute(N);
@@ -210,61 +262,197 @@ export class Noodles {
                     Loop({ start: int(0), end: int(PTS), type: 'int' }, ({ i }) => {
                         this.pos.element(base.add(i)).assign(vec4(0));
                     });
+                    this.box.element(int(instanceIndex).mul(2)).assign(vec4(1e5));
+                    this.box.element(int(instanceIndex).mul(2).add(1)).assign(vec4(-1e5));
                 }).Else(() => {
-                    Loop({ start: int(0), end: u.iterations, type: 'int' }, () => {
+                    Loop({ start: int(0), end: u.iterations, type: 'int', name: 'iter' }, () => {
                         // spacing: each pair of neighbours back to `seg` apart
+                        // (not across a cut; a held point doesn't move, its
+                        // neighbour does all the moving)
                         Loop({ start: int(0), end: int(PTS - 1), type: 'int' }, ({ i }) => {
-                            const A = this.pos.element(base.add(i));
-                            const B = this.pos.element(base.add(i).add(1));
-                            const d = B.xyz.sub(A.xyz);
-                            const L = max(length(d), 0.00001);
-                            const corr = d.mul(L.sub(u.seg).div(L).mul(0.5));
-                            A.assign(vec4(A.xyz.add(corr), 1));
-                            B.assign(vec4(B.xyz.sub(corr), 1));
+                            const a = base.add(i);
+                            const A = this.pos.element(a);
+                            const B = this.pos.element(a.add(1));
+                            const wa = select(held(a), float(0), float(1));
+                            const wb = select(held(a.add(1)), float(0), float(1));
+                            If(linked(a).and(wa.add(wb).greaterThan(0)), () => {
+                                const d = B.xyz.sub(A.xyz);
+                                const L = max(length(d), 0.00001);
+                                const corr = d.mul(L.sub(u.seg).div(L)).div(wa.add(wb));
+                                A.assign(vec4(A.xyz.add(corr.mul(wa)), 1));
+                                B.assign(vec4(B.xyz.sub(corr.mul(wb)), 1));
+                            });
                         });
                         // bending: points two apart can't get closer than the
                         // bend limit allows, and spring back straight a little
                         Loop({ start: int(0), end: int(PTS - 2), type: 'int' }, ({ i }) => {
-                            const A = this.pos.element(base.add(i));
-                            const B = this.pos.element(base.add(i).add(2));
-                            const d = B.xyz.sub(A.xyz);
-                            const L = max(length(d), 0.00001);
-                            const straight = u.seg.mul(2);
-                            const want = max(L.add(straight.sub(L).mul(u.stiffness)), u.minBend);
-                            const corr = d.mul(want.sub(L).div(L).mul(0.5));
-                            A.assign(vec4(A.xyz.sub(corr), 1));
-                            B.assign(vec4(B.xyz.add(corr), 1));
+                            const a = base.add(i);
+                            const A = this.pos.element(a);
+                            const B = this.pos.element(a.add(2));
+                            const wa = select(held(a), float(0), float(1));
+                            const wb = select(held(a.add(2)), float(0), float(1));
+                            If(linked(a).and(linked(a.add(1))).and(wa.add(wb).greaterThan(0)), () => {
+                                const d = B.xyz.sub(A.xyz);
+                                const L = max(length(d), 0.00001);
+                                const straight = u.seg.mul(2);
+                                const want = max(L.add(straight.sub(L).mul(u.stiffness)), u.minBend);
+                                const corr = d.mul(want.sub(L).div(L)).div(wa.add(wb));
+                                A.assign(vec4(A.xyz.sub(corr.mul(wa)), 1));
+                                B.assign(vec4(B.xyz.add(corr.mul(wb)), 1));
+                            });
                         });
                     });
-                    // nothing ends up under the plate or table
+                    // this noodle's bounding box (for the collision culling above)
+                    const lo = vec3(1e5).toVar(), hi = vec3(-1e5).toVar();
                     Loop({ start: int(0), end: int(PTS), type: 'int' }, ({ i }) => {
-                        const A = this.pos.element(base.add(i));
-                        const g = surfaceAt(A.xz).add(u.radius);
-                        If(A.y.lessThan(g), () => { A.assign(vec4(A.x, g, A.z, 1)); });
+                        const A = this.pos.element(base.add(i)).xyz;
+                        lo.assign(min(lo, A)); hi.assign(max(hi, A));
                     });
+                    this.box.element(int(instanceIndex).mul(2)).assign(vec4(lo, 0));
+                    this.box.element(int(instanceIndex).mul(2).add(1)).assign(vec4(hi, 0));
                 });
             });
         });
         this.chainPass = chainPass().compute(MAX);
 
+        // ---- pass 3 (one GPU thread per point, all at once): nothing ends
+        // up in the plate or table. The point itself, and the middle of the
+        // segments either side of it (so the straight bit of tube between two
+        // points can't cut through a rim): whichever needs the biggest push.
+        const outPass = Fn(() => {
+            const idx = int(instanceIndex);
+            const i = idx.mod(PTS);
+            const A = this.pos.element(idx);
+            If(A.w.greaterThan(0.5).and(held(idx).not()), () => {
+                const push = keepOut(A.xyz).xyz.sub(A.xyz).toVar();
+                If(i.greaterThan(0).and(linked(idx.sub(1))), () => {
+                    const M = A.xyz.add(this.pos.element(idx.sub(1)).xyz).mul(0.5);
+                    const pm = keepOut(M).xyz.sub(M);
+                    If(length(pm).greaterThan(length(push)), () => { push.assign(pm); });
+                });
+                If(i.lessThan(PTS - 1).and(linked(idx)), () => {
+                    const M = A.xyz.add(this.pos.element(idx.add(1)).xyz).mul(0.5);
+                    const pm = keepOut(M).xyz.sub(M);
+                    If(length(pm).greaterThan(length(push)), () => { push.assign(pm); });
+                });
+                A.assign(vec4(A.xyz.add(push), 1));
+                // (the same: a big push lifts it, it doesn't launch it)
+                const pv = this.prev.element(idx);
+                pv.assign(vec4(pv.xyz.add(carry(push)), pv.w));
+            });
+        });
+        this.outPass = outPass().compute(N);
+
         this.clearPass = Fn(() => {
             this.pos.element(instanceIndex).assign(vec4(0));
             this.prev.element(instanceIndex).assign(vec4(0));
             this.coat.element(instanceIndex).assign(vec4(0));
+            this.cover.element(instanceIndex).assign(0);
+            this.link.element(instanceIndex).assign(0);
+            this.hold.element(instanceIndex).assign(vec4(0));
+            If(instanceIndex.lessThan(MAX * 2), () => {
+                this.box.element(instanceIndex).assign(vec4(select(instanceIndex.mod(2).equal(0), float(1e5), float(-1e5))));
+            });
+        })().compute(N);
+
+        // ---- cutting rules (knife and spoon) ----
+        // A cut never makes a piece shorter than `minPiece` points: a cut
+        // that would is simply refused, and the piece stays as it is (a
+        // single point has no length to draw, so it looked like it vanished).
+        // canCut(idx): the link idx -> idx+1 may break, i.e. the piece on
+        // each side of it is long enough.
+        const canCut = (idx) => {
+            const i = idx.mod(PTS);
+            const ok = float(1).toVar();
+            // left piece: points idx, idx-1, ... joined back to idx-k
+            Loop({ start: int(1), end: u.minPiece, type: 'int', name: 'back' }, ({ back: k }) => {
+                If(i.sub(k).lessThan(0), () => { ok.assign(0); }).Else(() => {
+                    If(linked(idx.sub(k)).not(), () => { ok.assign(0); });
+                });
+            });
+            // right piece: points idx+1, idx+2, ... joined on to idx+1+k
+            Loop({ start: int(1), end: u.minPiece, type: 'int', name: 'fwd' }, ({ fwd: k }) => {
+                If(i.add(1).add(k).greaterThan(PTS - 1), () => { ok.assign(0); }).Else(() => {
+                    If(linked(idx.add(k)).not(), () => { ok.assign(0); });
+                });
+            });
+            return ok.greaterThan(0.5);
+        };
+        // several links that want to break close together (all threads
+        // decide at once): only the lowest one in any `minPiece` stretch
+        // does, so two cuts can't land side by side and leave a crumb
+        const firstInStretch = (idx, wants) => {
+            const i = idx.mod(PTS);
+            const first = float(1).toVar();
+            Loop({ start: int(1), end: u.minPiece, type: 'int', name: 'below' }, ({ below: k }) => {
+                If(i.sub(k).greaterThanEqual(0), () => {
+                    If(wants(idx.sub(k)), () => { first.assign(0); });
+                });
+            });
+            return first.greaterThan(0.5);
+        };
+
+        // ---- the knife: links the stroke cutA -> cutB crosses break
+        // (one thread per link; runs only while the knife moves) ----
+        const cross2 = (a, b) => a.x.mul(b.y).sub(a.y.mul(b.x));
+        const knifeHits = (k) => {
+            const A = this.pos.element(k), B = this.pos.element(k.add(1));
+            const p = A.xz, r = B.xz.sub(A.xz);
+            const q = u.cutA, sv = u.cutB.sub(u.cutA);
+            const den = cross2(r, sv);
+            const safe = select(abs(den).greaterThan(1e-9), den, float(1e-9));
+            const t = cross2(q.sub(p), sv).div(safe);
+            const w = cross2(q.sub(p), r).div(safe);
+            return k.mod(PTS).lessThan(PTS - 1).and(A.w.greaterThan(0.5)).and(linked(k)).and(held(k).not())
+                .and(abs(den).greaterThan(1e-9))
+                .and(t.greaterThanEqual(0)).and(t.lessThanEqual(1)).and(w.greaterThanEqual(0)).and(w.lessThanEqual(1));
+        };
+        this.knifePass = Fn(() => {
+            const idx = int(instanceIndex);
+            If(knifeHits(idx), () => {
+                If(canCut(idx).and(firstInStretch(idx, knifeHits)), () => {
+                    const A = this.pos.element(idx), B = this.pos.element(idx.add(1));
+                    this.link.element(idx).assign(0);
+                    // a tiny nudge apart, so the cut shows
+                    const r = B.xz.sub(A.xz);
+                    const dir = normalize(vec3(r.x, 0, r.y).add(vec3(0.00001, 0, 0))).mul(0.004);
+                    A.assign(vec4(A.xyz.sub(dir), 1));
+                    B.assign(vec4(B.xyz.add(dir), 1));
+                });
+            });
+        })().compute(N);
+
+        // ---- the spoon's edge: a noodle half in the scoop breaks where it
+        // leaves the scoop (run once, right after a scoop). If that would
+        // leave a too-small piece, it doesn't break: that bit just hangs
+        // off the spoon with the rest ----
+        const edgeWants = (k) => k.mod(PTS).lessThan(PTS - 1).and(linked(k))
+            .and(this.hold.element(k).w.notEqual(this.hold.element(k.add(1)).w));
+        this.edgePass = Fn(() => {
+            const idx = int(instanceIndex);
+            If(edgeWants(idx), () => {
+                If(canCut(idx).and(firstInStretch(idx, edgeWants)), () => {
+                    this.link.element(idx).assign(0);
+                });
+            });
         })().compute(N);
 
         // ---- drawing: one tube, drawn MAX times, bent onto the points ----
-        // the tube's vertices store (x, y) = around the circle, z = which ring.
-        // an extra ring at each end shrinks to a point to cap it.
+        // the tube's vertices store (x, y) = around the circle, z = where
+        // along the noodle (in points; 0.25 steps = SUB rings per segment).
+        // The rings follow a smooth curve THROUGH the points (Catmull-Rom),
+        // so bends are round, never a sharp corner. An extra ring at each end
+        // shrinks to a point to cap it.
         const verts = [], caps = [], index = [];
-        const rings = PTS + 2;
+        const along = (PTS - 1) * SUB + 1;
+        const rings = along + 2;
         for (let k = 0; k < rings; k++) {
-            const ring = Math.min(PTS - 1, Math.max(0, k - 1));
+            const t = Math.min(along - 1, Math.max(0, k - 1)) / SUB;
             const cap = k === 0 ? -1 : k === rings - 1 ? 1 : 0;
             for (let s = 0; s < SIDES; s++) {
                 const a = (s / SIDES) * Math.PI * 2;
                 const sc = cap ? 0 : 1;
-                verts.push(Math.cos(a) * sc, Math.sin(a) * sc, ring);
+                verts.push(Math.cos(a) * sc, Math.sin(a) * sc, t);
                 caps.push(cap);
             }
         }
@@ -278,35 +466,99 @@ export class Noodles {
         const geo = new THREE.BufferGeometry();
         geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
         geo.setAttribute('cap', new THREE.Float32BufferAttribute(caps, 1));
+        geo.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array((verts.length / 3) * 2), 2)); // (unused; stops a three.js warning)
         geo.setIndex(index);
 
         const base = int(instanceIndex).mul(PTS);
-        const ring = int(positionLocal.z);
+        // read the tube's ORIGINAL vertex (the geometry attribute itself):
+        // positionLocal gets replaced by the bent position once positionNode is
+        // applied, and anything worked out after that (the sauce colour, the
+        // shading under other noodles) would look up the wrong points
+        const raw = attribute('position', 'vec3');
+        const t = raw.z;
+        const k1 = min(int(t.floor()), int(PTS - 2));
+        const f = t.sub(float(k1));
         const at = (k) => this.pos.element(base.add(clamp(k, int(0), int(PTS - 1))));
-        const here = at(ring);
-        const T = normalize(at(ring.add(1)).xyz.sub(at(ring.sub(1)).xyz).add(vec3(0, 0, 0.000001)));
+        const Q0 = at(k1.sub(1)).xyz, p1 = at(k1).xyz, p2 = at(k1.add(1)).xyz, Q3 = at(k1.add(2)).xyz;
+        // cuts: is this segment joined, and the ones either side?
+        const cutL = k1.greaterThan(0).and(linked(base.add(max(k1.sub(1), int(0)))).not());
+        const cutHere = linked(base.add(k1)).not();
+        const cutR = k1.lessThan(PTS - 2).and(linked(base.add(k1).add(1)).not());
+        // across a cut the curve can't look at the other piece: pretend the
+        // noodle carries straight on instead
+        const p0 = select(cutL, p1.mul(2).sub(p2), Q0);
+        const p3 = select(cutR, p2.mul(2).sub(p1), Q3);
+        // Catmull-Rom: the smooth curve through p1 -> p2 (p0, p3 steer it)
+        const c1 = p2.sub(p0), c2 = p0.mul(2).sub(p1.mul(5)).add(p2.mul(4)).sub(p3);
+        const c3 = p1.mul(3).sub(p0).sub(p2.mul(3)).add(p3);
+        const here = p1.mul(2).add(c1.mul(f)).add(c2.mul(f.mul(f))).add(c3.mul(f.mul(f).mul(f))).mul(0.5);
+        const slope = c1.add(c2.mul(f.mul(2))).add(c3.mul(f.mul(f).mul(3))).mul(0.5);
+        const alive = min(at(k1).w, at(k1.add(1)).w);
+        // a cut segment draws nothing between its two points: a flat round
+        // end on each piece (the rings fold onto the point, like real cut
+        // spaghetti), and nothing across the gap
+        const leftEnd = f.lessThan(0.5);
+        const fullRing = f.lessThan(0.01).or(f.greaterThan(0.99));
+        const endDir = select(leftEnd, p1.sub(Q0), Q3.sub(p2)); // points along the piece
+        const Tc = normalize(select(cutHere, endDir, slope).add(vec3(0, 0, 0.000001)));
+        const T = Tc;
         const up = select(abs(T.y).greaterThan(0.95), vec3(1, 0, 0), vec3(0, 1, 0));
         const Bn = normalize(cross(T, up));
         const Nn = cross(Bn, T);
-        const around = Nn.mul(positionLocal.x).add(Bn.mul(positionLocal.y));
+        const around = Nn.mul(raw.x).add(Bn.mul(raw.y));
         const cap = attribute('cap', 'float');
-        const nWorld = varying(select(abs(cap).greaterThan(0.5), T.mul(cap), around), 'vNoodleNormal');
-        const coat = varying(this.coat.element(base.add(ring)), 'vNoodleCoat');
+        const cutFace = cutHere.and(fullRing.not()); // the centre of a cut end
+        const cutNormal = select(leftEnd, T, T.negate());
+        const nWorld = varying(select(abs(cap).greaterThan(0.5), T.mul(cap), select(cutFace, cutNormal, around)), 'vNoodleNormal');
+        // sauce: blended between points without fading to black where one
+        // point has none (colour weighted by how coated each point is)
+        const cA = this.coat.element(base.add(k1)), cB = this.coat.element(base.add(k1).add(1));
+        // (everything clamped to 0..1: a sauce colour can never come out
+        // brighter than white or darker than black)
+        const wA = clamp(cA.w, 0, 1), wB = clamp(cB.w, 0, 1);
+        const coatW = mix(wA, wB, f);
+        const coatRGB = clamp(mix(clamp(cA.xyz, 0, 1).mul(wA), clamp(cB.xyz, 0, 1).mul(wB), f).div(max(coatW, 0.001)), 0, 1);
+        const coat = varying(vec4(coatRGB, coatW), 'vNoodleCoat');
         const shade = varying(hash(float(instanceIndex).add(4.2)), 'vNoodleShade');
+        const covered = varying(mix(this.cover.element(base.add(k1)), this.cover.element(base.add(k1).add(1)), f), 'vNoodleCover');
 
         const mat = new THREE.MeshStandardNodeMaterial();
-        mat.positionNode = here.xyz.add(around.mul(u.radius)).mul(here.w);
+        const drawn = select(cutHere, select(leftEnd, p1, p2), here);
+        const ring = select(cutFace, float(0), float(1));
+        mat.positionNode = drawn.add(around.mul(u.radius).mul(ring)).mul(alive);
         mat.normalNode = normalize(cameraViewMatrix.mul(vec4(nWorld, 0)).xyz);
         const base0 = mix(vec3(u.color), vec3(u.color).mul(0.88), shade); // each noodle slightly different
-        mat.colorNode = mix(base0, coat.xyz, coat.w.mul(0.9));
+        // sauce just TINTS the noodle: same noodle, same lighting, its colour
+        // shifted toward the sauce's (no shine, no bumps, no extra layer)
+        mat.colorNode = clamp(mix(base0, coat.xyz, coat.w.mul(u.tint)), 0, 1);
+        // shading under other noodles: the environment light and its
+        // reflections (the HDRI: most of the light here, and it casts no
+        // shadows) fade where noodles lie on top, and the underside facing
+        // the plate is in the dark too. The shadow light's own shadows do the
+        // rest. So a noodle underneath reads as underneath, not see-through.
+        // Kept gentle: a noodle underneath is a little darker, never black,
+        // and a soft fill light lifts the deepest shade (no harsh
+        // dark-vs-bright contrast where noodles pile up)
+        const down = clamp(nWorld.y.negate(), 0, 1);
+        const under = clamp(covered.mul(0.3).mul(u.shade), 0, 0.45); // at most 45% darker
+        mat.aoNode = float(1).sub(under).mul(float(1).sub(down.mul(0.3).mul(u.shade)));
+        mat.emissiveNode = mat.colorNode.mul(u.fill);
         mat.roughness = P0.roughness;
         this.material = mat;
 
+        // drawn AFTER the plate's sauce layer: that layer is nudged toward the
+        // camera so it sits on the plate, and seen at an angle the nudge was
+        // enough to paint sauce (and its shading) over the bottom of a noodle.
+        // Being in the later "transparent" group fixes that; it's still fully
+        // solid (opacity 1) and still hides what's behind it.
+        mat.transparent = true;
+        mat.depthWrite = true;
         this.mesh = new THREE.Mesh(geo, mat);
+        this.mesh.renderOrder = 2;
         this.mesh.count = MAX;
         this.mesh.frustumCulled = false;
         this.mesh.castShadow = true;
-        this.mesh.receiveShadow = true;
+        this.mesh.receiveShadow = P0.selfShadow; // off: their sharp shadows on each other were the harshest dark bits
     }
 
     // push the slider values into the shader
@@ -320,14 +572,22 @@ export class Noodles {
         u.gravity.value = p.gravity;
         u.friction.value = p.friction;
         u.airDrag.value = p.airDrag;
+        u.maxPop.value = p.maxPop;
         u.iterations.value = Math.round(p.iterations);
         u.collide.value = p.collide ? 1 : 0;
+        u.clearance.value = p.clearance;
         u.color.value.set(p.color);
+        u.shade.value = p.shade;
+        u.fill.value = p.fill;
+        u.tint.value = p.tint;
+        if (this.mesh && this.mesh.receiveShadow !== p.selfShadow) {
+            this.mesh.receiveShadow = p.selfShadow;
+            this.material.needsUpdate = true;
+        }
+        u.wave.value = p.wave;
+        u.still.value = p.still;
+        u.minPiece.value = Math.max(2, Math.round(p.minPiece));
         if (this.material) this.material.roughness = p.roughness;
-    }
-
-    setPlate(plate) {
-        for (let i = 0; i < HEIGHT_SAMPLES; i++) this.heights[i] = plate.heights[i];
     }
 
     // drop one noodle at a world point (queued: one goes in per step, so
@@ -338,10 +598,48 @@ export class Noodles {
         this.active = true;
     }
 
+    // ---- for the utensils (js/project/utensils.js) ----
+    // the noodle points, read back from the GPU (only on a click)
+    async read(renderer) {
+        return new Float32Array(await renderer.getArrayBufferAsync(this.pos.value));
+    }
+    // hold points (Float32Array, 4 per point: offset xyz from the cursor, w = 1 held)
+    setHold(arr, renderer, breakEdges = false) {
+        this.hold.value.array.set(arr);
+        this.hold.value.needsUpdate = true;
+        if (breakEdges) renderer.compute(this.edgePass);
+    }
+    // the knife moved from a to b (x, z): cut what it crossed
+    cut(renderer, a, b) {
+        if (!this.active) return;
+        this.u.cutA.value.copy(a);
+        this.u.cutB.value.copy(b);
+        renderer.compute(this.knifePass);
+    }
+    static get PTS() { return PTS; }
+    static get MAX() { return MAX; }
+
     // noodles still waiting to drop in
     get busy() { return (this.queue?.length ?? 0) > 0; }
 
-    step(renderer, substeps) {
+    // compile the shaders now (while the page loads), so the first noodle
+    // you drop doesn't wait for them
+    warmUp(renderer) {
+        renderer.compute(this.pointPass);
+        renderer.compute(this.chainPass);
+        renderer.compute(this.outPass);
+        renderer.compute(this.knifePass);
+        renderer.compute(this.edgePass);
+    }
+
+    // frameDt: real seconds since the last frame. The noodles move in real
+    // time whatever the frame rate (a slow frame takes bigger steps instead
+    // of playing in slow motion)
+    step(renderer, substeps, frameDt = 1 / 60) {
+        const dt = Math.min(frameDt, 1 / 30) / substeps;
+        this.u.dtRatio.value = this.lastDt ? dt / this.lastDt : 1;
+        this.u.dt.value = dt;
+        this.lastDt = dt;
         if (!this.active) return; // no noodles yet: costs nothing
         for (let s = 0; s < substeps; s++) {
             const drop = this.queue?.shift();
@@ -354,9 +652,11 @@ export class Noodles {
                 this.next++;
             }
             renderer.compute(this.pointPass);
+            this.u.dtRatio.value = 1; // later substeps this frame are all the same length
             this.u.spawnStart.value = 0;
             this.u.spawnEnd.value = 0;
             renderer.compute(this.chainPass);
+            renderer.compute(this.outPass);
         }
     }
 

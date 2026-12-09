@@ -16,6 +16,7 @@
 // Every number is a slider in the panel (kitchen tab -> "bowl").
 // ------------------------------------------------------------------
 import * as THREE from 'three/webgpu';
+import { topHeightMap } from './heightmap.js';
 import {
     Fn, uniform, attribute, positionLocal, positionView, normalViewGeometry,
     float, vec3, mix, smoothstep, sin, atan, dFdx, dFdy, cross, dot, normalize, abs, sign, clamp, max,
@@ -50,6 +51,7 @@ export const BOWL = {
     rings: 0.696,
     ringSpacing: 0.088,
     texture: 0.37,
+    clay: 1,            // 1 = bare matte clay all over (no glaze, rim or shine), 0 = the glazed look
 };
 
 // ---- the profile: a path of [r, y] points from the inside centre, up the
@@ -101,7 +103,7 @@ function makeGlaze(p) {
     const rimWidth = u('rimWidth', p.rimWidth), rimRagged = u('rimRagged', p.rimRagged);
     const roughness = u('roughness', p.roughness), gloss = u('gloss', p.gloss);
     const rings = u('rings', p.rings), ringSpacing = u('ringSpacing', p.ringSpacing), texture = u('texture', p.texture);
-    const seed = u('seed', p.seed);
+    const seed = u('seed', p.seed), clay = u('clay', p.clay);
     const footLine = u('footLine', p.footHeight + 0.025);
     const bottomIn = u('bottomIn', p.footHeight + 0.05);
 
@@ -136,7 +138,9 @@ function makeGlaze(p) {
         c = mix(c, speckleColor, speckAmt);
         c = mix(c, rimColor, rimAmt.mul(float(1).sub(raw)));
         c = mix(c, clayColor, raw);
-        return c;
+        // bare clay: just the clay colour, a little uneven from the hand
+        const bare = clayColor.mul(patches.sub(0.5).mul(0.12).add(1));
+        return mix(c, bare, clay);
     })();
 
     // bumps (in world units): throwing rings + glaze orange peel + speckle pits + rough clay
@@ -167,8 +171,8 @@ function makeGlaze(p) {
     mat.colorNode = colorNode;
     mat.normalNode = normalNode;
     mat.clearcoatNormalNode = normalNode;
-    mat.roughnessNode = mix(roughness.add(patches.sub(0.5).mul(0.15)).sub(poolAmt.mul(0.15)), float(0.85), max(raw, rimAmt.mul(0.6)));
-    mat.clearcoatNode = gloss.mul(glazed).mul(float(1).sub(rimAmt.mul(0.7))).add(poolAmt.mul(0.3));
+    mat.roughnessNode = mix(mix(roughness.add(patches.sub(0.5).mul(0.15)).sub(poolAmt.mul(0.15)), float(0.85), max(raw, rimAmt.mul(0.6))), float(0.95), clay);
+    mat.clearcoatNode = gloss.mul(glazed).mul(float(1).sub(rimAmt.mul(0.7))).add(poolAmt.mul(0.3)).mul(float(1).sub(clay));
     mat.clearcoatRoughnessNode = float(0.12).add(patches.mul(0.12));
     mat.metalness = 0;
     return mat;
@@ -244,6 +248,10 @@ export function buildBowl(sauce, p = BOWL) {
     for (let i = 1; i <= top; i++) rimS += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
 
     const geo = lathe(p, pts, rimS);
+    // the real shape seen from above (wobble, wavy rim, lean, the whole
+    // rim and outside wall), measured for the physics: nothing can tuck
+    // under the rim or sink into the wall
+    const surface2D = topHeightMap(geo);
     if (!glaze) glaze = makeGlaze(p);
     updateGlaze(p);
     const body = new THREE.Mesh(geo, glaze);
@@ -272,6 +280,7 @@ export function buildBowl(sauce, p = BOWL) {
 
     // the sauce layer: the inside and the rim only
     const decalGeo = lathe(p, pts, rimS, top + 1);
+    // the real top surface (wobble, wavy rim, lean and all), measured for the physics
     decalGeo.translate(0, 0.003, 0);
     const decalMat = new THREE.MeshStandardMaterial({
         map: sauce.colorTexture, normalMap: sauce.normalTexture, roughnessMap: sauce.roughTexture,
@@ -306,6 +315,7 @@ export function buildBowl(sauce, p = BOWL) {
         radius: prof.rOut,
         extent: { x: 1, z: 1 }, // frame the view like the other round plates
         heightAt,
+        surface2D, // peas + noodles follow the exact handmade shape
         dispose() {
             geo.dispose(); decalGeo.dispose(); decalMat.dispose();
             contactGeo.dispose(); contactMat.dispose();

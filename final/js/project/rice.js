@@ -32,10 +32,17 @@ import { nextOrder } from './jello.js';
 import { dabAmount, paintCell, wipeCell, smoothSauce, pestoLook } from './foodsauce.js';
 import { foodTex, patchSample } from './foodtex.js';
 
+// the smaller of a and b, but blended over k where they're close (no crease)
+const smin = (a, b, k) => { const t = Math.max(k - Math.abs(a - b), 0) / k; return Math.min(a, b) - t * t * k * 0.25; };
+
 export const RICE = {
     scoopSize: 0.17,     // radius of one scoop dropped on the plate
     scoopHeight: 0.09,   // how tall one scoop is
     lumpy: 0.35,         // how irregular a scoop's outline and top are (0 = perfect dome)
+    spread: 1.5,         // a scoop dropped on a pile lands wider and flatter (same amount of
+                         // rice), more so the taller the pile: piles grow round and wide, not tall
+    heapSlope: 1,        // near a plate's rim, how high rice may pile for each step in from it
+                         // (rice at the rim is never above it; further in it can heap up)
     dropRate: 3,         // scoops per second while you hold the mouse down
     spoonDepth: 0.045,   // the deepest the spoon digs in one go (half a scoop: a pile
                          // two scoops tall takes about four spoonfuls to clear)
@@ -381,18 +388,30 @@ export class Rice {
     // rim's circle, or higher than the rim, is trimmed off (rice stays level
     // with the rim, it doesn't climb over it)
     keepInRim() {
-        const rim = this.rim, plate = this.guard.plateGrid;
+        const rim = this.rim;
         if (!rim) return;
-        for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) {
-            const i = z * N + x;
+        for (let i = 0; i < N * N; i++) {
             if (this.h[i] <= 0) continue;
-            const k = CELL / Math.min(rim.a, rim.b);
-            const qx = (x * CELL - HALF) / rim.a, qz = (z * CELL - HALF) / rim.b;
-            const lobe = Math.abs(Math.cos(((rim.scallops ?? 0) * Math.atan2(qz, qx)) / 2));
-            const edge = 1 - (rim.depth ?? 0) * Math.pow(1 - lobe, rim.sharp ?? 1);
-            if (Math.hypot(qx, qz) / edge > 1 + k) { this.h[i] = 0; continue; }
-            if (plate) this.h[i] = Math.max(0, Math.min(this.h[i], rim.y - plate[i]));
+            this.h[i] = Math.max(0, Math.min(this.h[i], this.rimCap(i)));
         }
+    }
+    // how high rice may be at grid point i: 0 past the rim; at the rim, up
+    // to the rim's top; further in, a little more for each step in (a heap's
+    // slope). (It used to be the rim's height everywhere, which sliced
+    // every pile flat on top with a sharp edge: one scoop is taller than a
+    // paper plate's rim)
+    rimCap(i) {
+        const rim = this.rim, plate = this.guard.plateGrid;
+        if (!rim) return Infinity;
+        const x = i % N, z = (i - x) / N;
+        const k = CELL / Math.min(rim.a, rim.b);
+        const qx = (x * CELL - HALF) / rim.a, qz = (z * CELL - HALF) / rim.b;
+        const lobe = Math.abs(Math.cos(((rim.scallops ?? 0) * Math.atan2(qz, qx)) / 2));
+        const edge = 1 - (rim.depth ?? 0) * Math.pow(1 - lobe, rim.sharp ?? 1);
+        const d = Math.hypot(qx, qz) / edge; // (1 = on the rim)
+        if (d > 1 + k) return 0;
+        const inside = Math.max(0, 1 - d) * Math.min(rim.a, rim.b);
+        return (plate ? rim.y - plate[i] : Infinity) + RICE.heapSlope * inside;
     }
 
     upload() {
@@ -573,6 +592,12 @@ export class Rice {
     // drop one lumpy scoop (adds to whatever is there: scoops merge)
     drop(worldPoint, radius = RICE.scoopSize, height = RICE.scoopHeight) {
         const spot = this.toGrid(worldPoint);
+        // on a pile already: wider and flatter, the same amount of rice
+        // (only smooth domes are ever added, so the pile stays smooth)
+        let under = 0;
+        this.each(spot, radius * 0.5, (i) => { under = Math.max(under, this.h[i] + this.raised(i)); });
+        const grow = 1 + RICE.spread * under / height;
+        radius *= Math.sqrt(grow); height /= grow;
         const lumpy = RICE.lumpy;
         const p1 = Math.random() * 6.28, p2 = Math.random() * 6.28, p3 = Math.random() * 6.28;
         const bumps = [0, 1, 2].map(() => [Math.random() * 6.28, Math.random() * 6.28]);
@@ -593,16 +618,23 @@ export class Rice {
         // the part that lands on a jello is painted onto that jello
         const onJello = this.topping?.addRice(spot.x, spot.z, reach, domeAt) ?? false;
         // the part that lands on other food lies on top of it (a second layer)
-        const order = nextOrder(), lift = this.foodLift(spot, reach);
+        nextOrder(); // (keeps the order of what's put down)
         this.each(spot, reach, (i) => {
             const x = (i % N) * CELL - HALF, z = Math.floor(i / N) * CELL - HALF;
             if (onJello && this.topping.covers(x, z)) { if (domeAt(x, z) > 0) this.sauce[i * 4 + 3] = 0; return; }
             const h = domeAt(x, z);
             if (h <= 0) return;
             this.sauce[i * 4 + 3] = 0; // fresh rice: no sauce on it
-            if (this.up[i] > 0.0005) { this.up[i] += h; this.upOrder[i] = order; }           // on rice that's on food
-            else if (lift[i] > 0.003) { this.lift[i] = lift[i]; this.up[i] = h; this.upOrder[i] = order; } // on food
-            else this.h[i] += h;                                                            // on the plate
+            // the scoop is added onto the rice there (smooth domes added
+            // together stay smooth and round)
+            const T = this.h[i] + this.raised(i) + h;
+            // all of it is one layer of rice on the plate: it fills in round
+            // and over any food there (food lies on top of the rice from
+            // then on). Rice that was lying on food merges in. (Rice on a
+            // separate layer over food, beside rice on the plate, met it in
+            // sharp shelves, and the food under it kept getting pushed up)
+            if (this.up[i] > 0.0005) { this.up[i] = 0; this.lift[i] = 0; this.upOrder[i] = 0; }
+            this.h[i] = Math.max(0, smin(T, this.rimCap(i), 0.03)); // (eased in under the rim's limit, no sharp edge)
         });
         if (onJello) this.topping.shareHeights(); else this.upload();
     }

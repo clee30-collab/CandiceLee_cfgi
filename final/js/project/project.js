@@ -71,7 +71,8 @@ export function start(game) {
     addSteelPlatter(game);
     addPaperPlate(game);
     addBowl(game);
-    addStain(game).catch((err) => console.warn('title stain:', err));
+    if (SHOW_LOGO) addStain(game).catch((err) => console.warn('title stain:', err));
+    if (!SHOW_SERVE) document.getElementById('serve')?.style.setProperty('display', 'none');
     // the controls panel is hidden for now (set SHOW_PANEL to true to bring it back)
     if (!SHOW_PANEL) document.getElementById('pane')?.style.setProperty('display', 'none');
     // no plate tilting in the project: the tilt keys (WASD / arrows) are
@@ -214,6 +215,10 @@ export const SAUCE_LOOK = {
 const SHOW_PANEL = true;
 // tilting the plate with WASD / the arrow keys (off in the project for now)
 const CAN_TILT = false;
+// the serve button (off for now: set to true to bring it back)
+const SHOW_SERVE = false;
+// the red wine stain title / logo, top right (off for now: true brings it back)
+const SHOW_LOGO = false;
 
 export const PESTO = {
     on: true,

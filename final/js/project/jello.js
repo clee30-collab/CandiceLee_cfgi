@@ -112,6 +112,46 @@ export const nextOrder = () => ++placed;
 const SK = 1;                         // sauce on a piece: one sauce cell every SK jello cells
 const SG = G / SK;                   // (was every other cell: 32 x 32 made a wavy, stepped edge)
 
+// ---------------- smooth knife cuts ----------------
+// A cut divides the piece's grid cells, which alone gives a stair-stepped
+// edge. So each piece also keeps the knife's actual path for every cut it
+// came out of (in its own grid's frame, which never changes as it moves),
+// and its edge is drawn exactly along that path (see writeField).
+// CPU only, when a piece's shape changes: no GPU cost.
+export const JELLO_CUT = {
+    smooth: true,    // smooth cut lines (false = the old stepped edge)
+    inset: 0.3,      // how far in from the cut line the top edge sits (grid cells)
+};
+// signed distance from (x, z) to a path (> 0 on its left), and that left
+// direction there: [distance, nx, nz]
+function pathSD(pts, x, z) {
+    let best = Infinity, sd = 0, nx = 0, nz = 1;
+    for (let i = 0; i < pts.length - 1; i++) {
+        const [ax, az] = pts[i], [bx, bz] = pts[i + 1];
+        const dx = bx - ax, dz = bz - az, L2 = dx * dx + dz * dz || 1e-12;
+        const t = Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / L2));
+        const d = Math.hypot(x - (ax + dx * t), z - (az + dz * t));
+        if (d < best) {
+            best = d;
+            const L = Math.sqrt(L2);
+            sd = (dx * (z - az) - dz * (x - ax)) >= 0 ? d : -d;
+            nx = -dz / L; nz = dx / L;
+        }
+    }
+    return [sd, nx, nz];
+}
+// the knife's path through a piece, made longer at both ends (so it
+// reaches past the piece's edge), and its small wiggles dropped
+function cutPath(raw) {
+    const pts = [raw[0]];
+    for (const q of raw.slice(1)) { const l = pts[pts.length - 1]; if (Math.hypot(q[0] - l[0], q[1] - l[1]) > CJ * 1.5) pts.push(q); }
+    const end = raw[raw.length - 1], l = pts[pts.length - 1];
+    if (pts.length === 1 || Math.hypot(end[0] - l[0], end[1] - l[1]) > 1e-6) pts.push(end);
+    if (pts.length < 2) return null;
+    const ext = (a, b) => { const dx = a[0] - b[0], dz = a[1] - b[1], L = Math.hypot(dx, dz) || 1; return [a[0] + dx / L * 0.5, a[1] + dz / L * 0.5]; };
+    return [ext(pts[0], pts[1]), ...pts, ext(pts[pts.length - 1], pts[pts.length - 2])];
+}
+
 // ---------------- shapes ----------------
 // mould side profile (no ridges yet): up the side, round the top corner,
 // across the slightly domed top
@@ -375,11 +415,41 @@ class Group {
         // its outline: 1/0 jello, softened (1 2 1 across and down) so the
         // half-way line is a smooth curve, not a staircase along the grid
         const f = piece.field, t = this.maskTmp, b = this.blur, e = this.edge.value.array, o = piece.slot * G * G * 4;
-        const at = (x, z) => (f[z * G + x] > EMPTY ? 1 : 0);
+        // smooth knife cuts: for every grid point, the cut line that bounds
+        // it (s = how far inside it is, px/pz = the way inside)
+        const cuts = JELLO_CUT.smooth && piece.cuts?.length ? piece.cuts : null;
+        let cov = null, cs = null, cpx = null, cpz = null;
+        if (cuts) {
+            cov = this.cov ??= new Float32Array(G * G); cs = this.cs ??= new Float32Array(G * G);
+            cpx = this.cpx ??= new Float32Array(G * G); cpz = this.cpz ??= new Float32Array(G * G);
+            for (let z = 0; z < G; z++) for (let x = 0; x < G; x++) {
+                const i = z * G + x;
+                cov[i] = 1; cs[i] = Infinity;
+                for (const c of cuts) {
+                    const [d, nx, nz] = pathSD(c.pts, x * CJ - SPAN, z * CJ - SPAN);
+                    const sIn = d * c.side, k = Math.min(1, Math.max(0, 0.5 + sIn / CJ));
+                    if (Math.abs(sIn) < Math.abs(cs[i])) { cs[i] = sIn; cpx[i] = nx * c.side; cpz[i] = nz * c.side; }
+                    if (k < cov[i]) cov[i] = k;
+                }
+            }
+        }
+        // (near a cut, the outline before it was cut is what's softened:
+        // the cut line itself is exact)
+        const at = cuts
+            ? (x, z) => { const i = z * G + x; return f[i] > EMPTY || (piece.full[i] && Math.abs(cs[i]) < CJ * 2.5) ? 1 : 0; }
+            : (x, z) => (f[z * G + x] > EMPTY ? 1 : 0);
         for (let z = 0; z < G; z++) for (let x = 0; x < G; x++)
             t[z * G + x] = (at(Math.max(0, x - 1), z) + 2 * at(x, z) + at(Math.min(G - 1, x + 1), z)) / 4;
         for (let z = 0; z < G; z++) for (let x = 0; x < G; x++)
             b[z * G + x] = (t[Math.max(0, z - 1) * G + x] + 2 * t[z * G + x] + t[Math.min(G - 1, z + 1) * G + x]) / 4;
+        // is the cut what makes the edge here (near the cut line, and not
+        // at the jello's own outline)?
+        const cutEdge = cuts ? (this.cutEdge ??= new Uint8Array(G * G)) : null;
+        if (cuts) for (let i = 0; i < G * G; i++) {
+            cutEdge[i] = Math.abs(cs[i]) < CJ * 1.5 && b[i] > 0.6 ? 1 : 0;
+            b[i] = Math.min(b[i], cov[i]);
+        }
+        const byCut = (i) => cuts && cutEdge[i] === 1;
         const B = (x, z) => { // (between grid points: blended)
             x = Math.min(G - 1, Math.max(0, x)); z = Math.min(G - 1, Math.max(0, z));
             const x0 = Math.min(G - 2, Math.floor(x)), z0 = Math.min(G - 2, Math.floor(z)), u = x - x0, v = z - z0;
@@ -401,7 +471,12 @@ class Group {
                     const xx = x + dx, zz = z + dz;
                     if (xx >= 0 && zz >= 0 && xx < G && zz < G && !(f[zz * G + xx] > EMPTY)) { rim = true; break; }
                 }
-                if (rim) e[k + 3] = outAt(x, z) + 20;
+                if (rim && byCut(i)) {
+                    // along a cut: the top edge sits a steady `inset` in from the cut line
+                    const m = Math.max(-1.2 * CJ, Math.min(0.9 * CJ, JELLO_CUT.inset * CJ - cs[i]));
+                    e[k] = cpx[i] * m; e[k + 1] = cpz[i] * m;
+                    e[k + 3] = Math.atan2(-cpz[i], -cpx[i]) + 20;
+                } else if (rim) e[k + 3] = outAt(x, z) + 20;
                 continue;
             }
             let near = false, ax = 0, az = 0;
@@ -411,6 +486,13 @@ class Group {
                 near = true; ax += dx; az += dz;
             }
             if (!near) { e[k + 2] = 0; continue; }
+            if (byCut(i)) {
+                // along a cut: exactly onto the cut line
+                const m = Math.min(1.45 * CJ, -cs[i]);
+                e[k] = cpx[i] * m; e[k + 1] = cpz[i] * m; e[k + 2] = 0.5;
+                e[k + 3] = Math.atan2(-cpz[i], -cpx[i]) + 10;
+                continue;
+            }
             // which way the jello is (the softened outline's slope; or, if
             // that's flat, the average way to the jello points around it)
             let gx = (B(x + 1, z) - B(x - 1, z)) / 2, gz = (B(x, z + 1) - B(x, z - 1)) / 2;
@@ -493,8 +575,9 @@ export class Jellos {
     }
 
     // ---- making pieces ----
-    newPiece(group, field, x, z, y, rot) {
+    newPiece(group, field, x, z, y, rot, cuts = null, full = null) {
         const p = { group, field, x, z, y, rot, vx: 0, vz: 0, wob: [0, 0], wobV: [0, 0], wobbling: false, held: false, on: null, offX: 0, offZ: 0 };
+        if (cuts?.length) { p.cuts = cuts; p.full = full; } // (smooth cut edges it came out of)
         this.measure(p);
         if (!group.add(p)) return null;
         return p;
@@ -795,7 +878,7 @@ export class Jellos {
         p.group.writeField(p);
         const made = [p];
         for (let i = 1; i < fields.length; i++) {
-            const q = this.newPiece(p.group, fields[i], p.x, p.z, p.y, p.rot);
+            const q = this.newPiece(p.group, fields[i], p.x, p.z, p.y, p.rot, p.cuts, p.full);
             if (!q) continue;
             q.p = p.p; q.color = p.color; q.on = p.on; q.offX = p.offX; q.offZ = p.offZ;
             made.push(q);
@@ -829,6 +912,8 @@ export class Jellos {
             if (Math.max(ax, bx) < -SPAN || Math.min(ax, bx) > SPAN || Math.max(az, bz) < -SPAN || Math.min(az, bz) > SPAN) continue;
             p.knife ??= new Uint8Array(G * G);
             p.knifeLine ??= [ax, az];          // where the stroke came in (for which way to push apart)
+            p.knifePts ??= [[ax, az]];         // the whole stroke (for a smooth cut line)
+            p.knifePts.push([bx, bz]);
             const w = CJ * 0.75, len2 = (bx - ax) ** 2 + (bz - az) ** 2 || 1e-9;
             let marked = false;
             const x0 = Math.max(0, Math.floor((Math.min(ax, bx) - w + SPAN) / CJ)), x1 = Math.min(G - 1, Math.ceil((Math.max(ax, bx) + w + SPAN) / CJ));
@@ -846,7 +931,7 @@ export class Jellos {
 
     // the knife is lifted (or left the plate): forget the marks
     endCut() {
-        for (const p of this.pieces) { p.knife = null; p.knifeLine = null; }
+        for (const p of this.pieces) { p.knife = null; p.knifeLine = null; p.knifePts = null; }
     }
 
     // has the marked path gone through? then divide the piece
@@ -887,18 +972,48 @@ export class Jellos {
         }
         const fields = parts.map(() => new Float32Array(G * G));
         for (let k = 0; k < G * G; k++) if (label[k] >= 0) fields[label[k]][k] = f[k];
+        // smooth cut: the cells along the knife's path go to the side of
+        // the path they're on (not just whichever side reached them first),
+        // and each piece remembers the path as one of its edges
+        const path = JELLO_CUT.smooth && p.knifePts ? cutPath(p.knifePts) : null;
+        let sides = null;
+        if (path && parts.length === 2) {
+            const sd = new Float32Array(G * G), vote = [0, 0];
+            for (let k = 0; k < G * G; k++) {
+                if (f[k] <= EMPTY) continue;
+                sd[k] = pathSD(path, (k % G) * CJ - SPAN, ((k / G) | 0) * CJ - SPAN)[0];
+                if (Math.abs(sd[k]) < CJ * 3) vote[label[k]] += Math.sign(sd[k]);
+            }
+            const s0 = Math.sign(vote[0]), s1 = Math.sign(vote[1]);
+            if (s0 && s1 && s0 !== s1) {
+                sides = [s0, s1];
+                for (let k = 0; k < G * G; k++) {
+                    if (f[k] <= EMPTY || Math.abs(sd[k]) >= CJ * 3) continue;
+                    const j = (sd[k] >= 0 ? 1 : -1) === s0 ? 0 : 1;
+                    fields[j][k] = f[k]; fields[1 - j][k] = 0;
+                }
+                if (fields.some((fl) => fl.reduce((n, h) => n + (h > EMPTY ? 1 : 0), 0) < JELLO.minPiece)) sides = null;
+            }
+        }
+        if (path && parts.length === 2 && !sides) { // (couldn't tell the sides apart: the old way)
+            fields.forEach((fl) => fl.fill(0));
+            for (let k = 0; k < G * G; k++) if (label[k] >= 0) fields[label[k]][k] = f[k];
+        }
+        const full = p.full ?? Uint8Array.from(f, (h) => (h > EMPTY ? 1 : 0));
+        const cutsFor = (j) => (sides ? [...(p.cuts ?? []), { pts: path, side: sides[j] }] : p.cuts);
         // which way to push them apart: across the knife's path
         const [ax, az] = p.knifeLine, [bx, bz] = p.knifeEnd;
         let nx = -(bz - az), nz = bx - ax;
         const nl = Math.hypot(nx, nz) || 1; nx /= nl; nz /= nl;
-        p.knife = null; p.knifeLine = null;
+        p.knife = null; p.knifeLine = null; p.knifePts = null;
         const rice = p.rice, sauce = p.sauce;
         p.field = fields[0];
+        p.cuts = cutsFor(0); if (p.cuts) { p.full = full; p.ownFull = false; }
         this.measure(p);
         p.group.writeField(p);
         const made = [p];
         for (let i = 1; i < fields.length; i++) {
-            const q = this.newPiece(p.group, fields[i], p.x, p.z, p.y, p.rot);
+            const q = this.newPiece(p.group, fields[i], p.x, p.z, p.y, p.rot, cutsFor(i), full);
             if (!q) continue;
             q.p = p.p; q.color = p.color; q.on = p.on; q.offX = p.offX; q.offZ = p.offZ;
             made.push(q);
@@ -943,6 +1058,7 @@ export class Jellos {
             const left = h - bowl < 0.004 ? 0 : h - bowl;
             crumbs.total += (h - left) * CJ * CJ;
             p.field[k] = left;
+            if (!left && p.full) { if (!p.ownFull) { p.full = p.full.slice(); p.ownFull = true; } p.full[k] = 0; } // (dug through: not part of its outline any more)
             if (p.rice) p.rice[k] = 0; // (the rice on top goes with the spoonful)
             if (p.sauce && iz % SK === 0 && ix % SK === 0) p.sauce[((iz / SK) * SG + ix / SK) * 4 + 3] = 0; // (and its sauce)
         }

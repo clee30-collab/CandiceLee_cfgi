@@ -797,6 +797,10 @@ export const PEA_FEEL = {
     // bowlFriction / 6.4: 4 = the steeper part of the wall still lets go)
     bowlFriction: 4,
     bowlDamping: 14,
+    // real static friction: a resting pea only moves when something pushes
+    // it harder than its friction (a pea on a gentle slope, or squeezed a
+    // little by its neighbours, stays exactly still: no creeping, no jitter)
+    stiction: true,
     stiffness: 2.5, // how hard touching peas push apart (was 6: lower = no jumpy shoving)
     bounce: 0.05,   // how much a dropped pea springs back up (was 0.25)
     // a pea squeezed by several others gets a share of their pushes, not the
@@ -820,6 +824,7 @@ function addResting(game) {
         game.params.peas.stiffness = PEA_FEEL.stiffness;
         peas.u.friction.value = bowl ? PEA_FEEL.bowlFriction : PEA_FEEL.friction;
         peas.u.bounce.value = PEA_FEEL.bounce;
+        peas.u.stiction.value = PEA_FEEL.stiction ? 1 : 0;
         peas.u.shareContacts.value = PEA_FEEL.share;
     };
     feel();
@@ -851,6 +856,7 @@ function addResting(game) {
     const pf = pane.kitchen.addFolder({ title: 'pea feel', expanded: false });
     pf.addBinding(PEA_FEEL, 'damping', { label: 'rolling damping', min: 0, max: 20 });
     pf.addBinding(PEA_FEEL, 'friction', { min: 0, max: 6 });
+    pf.addBinding(PEA_FEEL, 'stiction', { label: 'resting peas stay put' });
     pf.addBinding(PEA_FEEL, 'bowlFriction', { label: 'bowl: friction', min: 0, max: 10 });
     pf.addBinding(PEA_FEEL, 'bowlDamping', { label: 'bowl: rolling damping', min: 0, max: 30 });
     pf.addBinding(PEA_FEEL, 'stiffness', { label: 'push apart', min: 0.5, max: 10 });

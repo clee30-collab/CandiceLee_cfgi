@@ -54,6 +54,11 @@ export class Peas {
             // lost per second), so they stop instead of gliding like on glass;
             // bounce = how much a landing pea springs back up (default as before)
             friction: uniform(0),
+            // OPT-IN stiction (1 = on): friction brakes AFTER this step's
+            // pushes (downhill pull, other peas) are added, so a pea whose
+            // push is weaker than friction stays exactly still. Off (0), the
+            // brake comes first and a pea on a gentle slope creeps every step.
+            stiction: uniform(0),
             bounce: uniform(0.25),
             // shareContacts > 0: a pea touching several peas gets a share of
             // their pushes, not the sum (see the pea-vs-pea step)
@@ -179,8 +184,10 @@ export class Peas {
                     // damping: rolling resistance, so peas settle instead of skating
                     V.xz.assign(V.xz.mul(exp(u.damping.negate().mul(u.dt))));
                     // friction (opt-in): brakes by a steady amount, and stops a slow pea dead
-                    const sp = length(V.xz), brake = u.friction.mul(u.dt);
-                    V.xz.assign(select(sp.greaterThan(brake), V.xz.mul(float(1).sub(brake.div(max(sp, 0.0001)))), vec2(0)));
+                    If(u.stiction.lessThan(0.5), () => {
+                        const sp = length(V.xz), brake = u.friction.mul(u.dt);
+                        V.xz.assign(select(sp.greaterThan(brake), V.xz.mul(float(1).sub(brake.div(max(sp, 0.0001)))), vec2(0)));
+                    });
                 });
 
                 // utensil: shove peas away and drag them along with the motion.
@@ -259,6 +266,11 @@ export class Peas {
 
                 // integrate sideways
                 V.xz.addAssign(acc.mul(u.dt));
+                // (stiction on: the brake, after everything that pushed it)
+                If(u.stiction.greaterThan(0.5).and(grounded), () => {
+                    const sp = length(V.xz), brake = u.friction.mul(u.dt);
+                    V.xz.assign(select(sp.greaterThan(brake), V.xz.mul(float(1).sub(brake.div(max(sp, 0.0001)))), vec2(0)));
+                });
                 const nextXZ = P.xz.add(V.xz.mul(u.dt)).toVar();
 
                 // walls: if the surface ahead is much higher than the pea

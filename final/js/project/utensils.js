@@ -607,8 +607,12 @@ export class Utensils {
         camera.updateMatrixWorld();
         this.ray.setFromCamera(ndc, camera);
         const { origin, direction } = this.ray.ray;
-        // anchor: below the held food on that line (so the food is in front)
-        const y = (pointer.hit?.point.y ?? 0) + UTENSIL.lift * 0.4;
+        // anchor: holding food, just behind it on that line (the held food
+        // shows in front of the utensil; food lying below stays behind it)
+        const holding = !!this.state || this.pending || !!this.trash;
+        const y = holding && this.holdY !== undefined
+            ? this.holdY - 0.03
+            : (pointer.hit?.point.y ?? 0) + UTENSIL.lift * 0.4;
         const s = Math.abs(direction.y) > 1e-4 ? (y - origin.y) / direction.y : 3;
         const anchor = origin.clone().addScaledVector(direction, Math.max(s, 0.1));
         // size: so one picture pixel = one screen pixel at that distance
@@ -620,8 +624,9 @@ export class Utensils {
         const k = sp.world ? sp.world / sp.w : perPx;
         // (turned about its hot spot, `angle` radians (the napkin's swing))
         const ang = sp.angle?.() ?? 0;
-        // (a tool that holds no food (the napkin) is drawn over everything)
-        quad.renderOrder = sp.onTop ? 100 : 1;
+        // holding nothing (or the napkin): drawn over everything. Holding
+        // food: drawn before the food, so the held food can show in front
+        quad.renderOrder = sp.onTop || !holding ? 100 : 1;
         quad.quaternion.copy(camera.quaternion);
         if (ang) quad.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), ang));
         quad.scale.set(W * k, H * k, 1);

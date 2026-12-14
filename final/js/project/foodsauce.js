@@ -40,9 +40,11 @@ export function paintCell(arr, i, c, a, pesto = 0) {
     arr[o + 3] = na;
 }
 
-// wipe cell i (the napkin, the knife's wipe)
+// wipe cell i (the napkin, the knife's wipe). WIPE.k: how much of a full
+// wipe (the napkin sets it lower for a light, fast wipe, js/project/napkin.js)
+export const WIPE = { k: 1 };
 export function wipeCell(arr, i, a) {
-    arr[i * 4 + 3] *= 1 - a;
+    arr[i * 4 + 3] *= 1 - a * WIPE.k;
 }
 
 // ---- how sauce looks on a food (in its shader) ----

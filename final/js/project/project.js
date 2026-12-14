@@ -17,6 +17,7 @@ import { ANCHOVY, Anchovies } from './anchovy.js';
 import { GREEN_ONION, GreenOnions } from './greenonion.js';
 import { FLAT_UTENSILS, FlatUtensils } from './flatutensils.js';
 import { UTENSIL, Utensils } from './utensils.js';
+import { NAPKIN, Napkin } from './napkin.js';
 import { CUTLERY } from './cutlery.js';
 import { addMetalPane } from './metaltex.js';
 import { RICE, Rice } from './rice.js';
@@ -122,7 +123,28 @@ export function start(game) {
     utensils.rice.foodTops = () => [utensils.anchovies.tops, utensils.onions.tops];
     utensils.rice.noodles = () => noodles.cpu;
     addSauceOnFood(game, utensils.rice, [utensils.jellos, utensils.anchovies, utensils.onions]);
+    utensils.napkin = addNapkin(game, utensils, noodles); // wipes sauce off (after the sauce-on-food wiring)
     addPeaGuard(game, rest, guard);
+}
+
+// ---- the napkin (js/project/napkin.js): above the utensils, wipes sauce ----
+function addNapkin(game, utensils, noodles) {
+    const napkin = new Napkin(game, utensils, noodles);
+    const f = game.pane.kitchen.addFolder({ title: 'napkin', expanded: false });
+    f.addBinding(NAPKIN, 'width', { label: 'width (of the utensils)', min: 0.4, max: 1 });
+    f.addBinding(NAPKIN, 'gap', { label: 'gap above utensils', min: 0, max: 0.4 });
+    f.addBinding(NAPKIN, 'contrast', { label: 'texture strength', min: 1, max: 8 }).on('change', () => napkin.strengthen());
+    f.addBinding(NAPKIN, 'tone', { label: 'grey (255 = white)', min: 150, max: 255 }).on('change', () => napkin.strengthen());
+    f.addBinding(NAPKIN, 'shadow', { min: 0, max: 1 });
+    f.addBinding(NAPKIN, 'tilt', { label: 'held lean (deg)', min: -30, max: 30 });
+    f.addBinding(NAPKIN, 'slow', { label: 'hard below (px/s)', min: 20, max: 1000 });
+    f.addBinding(NAPKIN, 'fast', { label: 'soft above (px/s)', min: 200, max: 4000 });
+    f.addBinding(NAPKIN, 'hardR', { label: 'hard eraser size', min: 0.005, max: 0.1 });
+    f.addBinding(NAPKIN, 'softR', { label: 'soft eraser size', min: 0.02, max: 0.25 });
+    f.addBinding(NAPKIN, 'softTake', { label: 'soft: how much it takes', min: 0.02, max: 1 });
+    const copy = f.addButton({ title: 'copy settings' });
+    copy.on('click', () => copySettings(copy, 'NAPKIN', NAPKIN, 'napkin.js'));
+    return napkin;
 }
 
 // ---- the fork, spoon and knife (js/project/utensils.js) ----

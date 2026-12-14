@@ -123,6 +123,8 @@ export class Utensils {
     }
 
     async sprite(type) {
+        // a tool with its own picture (the napkin, js/project/napkin.js)
+        if (this.customSprites?.[type]) return this.customSprites[type]();
         const paper = this.game.plate?.type === 'paper';
         const key = `${type}-${paper}-${UTENSIL.size}-${UTENSIL.tilt}-${CUTLERY.color}-${CUTLERY.bright}-${CUTLERY.roughness}-${metalKey()}`;
         if (!this.sprites[key]) {
@@ -173,6 +175,8 @@ export class Utensils {
             this.game.putDownUtensil();
             return;
         }
+        // the napkin only wipes sauce while pressed (js/project/napkin.js)
+        if (tool === 'napkin') return;
         if (tool === 'knife') {
             this.knifeDown = true;
             this.trail = [[this.mouse.x, this.mouse.y]];
@@ -611,13 +615,21 @@ export class Utensils {
         const depth = anchor.clone().applyMatrix4(camera.matrixWorldInverse).z * -1;
         const perPx = (2 * depth * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)) / rect.height;
         const W = sp.fullW, H = sp.fullH;
+        // (a picture with a size in the scene, `world` wide (the napkin):
+        // that size; otherwise one picture pixel = one screen pixel)
+        const k = sp.world ? sp.world / sp.w : perPx;
+        // (turned about its hot spot, `angle` radians (the napkin's swing))
+        const ang = sp.angle?.() ?? 0;
+        // (a tool that holds no food (the napkin) is drawn over everything)
+        quad.renderOrder = sp.onTop ? 100 : 1;
         quad.quaternion.copy(camera.quaternion);
-        quad.scale.set(W * perPx, H * perPx, 1);
-        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-        const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+        if (ang) quad.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), ang));
+        quad.scale.set(W * k, H * k, 1);
+        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(quad.quaternion);
+        const up = new THREE.Vector3(0, 1, 0).applyQuaternion(quad.quaternion);
         quad.position.copy(anchor)
-            .addScaledVector(right, (W / 2 - sp.hot[0]) * perPx)
-            .addScaledVector(up, (sp.hot[1] - H / 2) * perPx);
+            .addScaledVector(right, (W / 2 - sp.hot[0]) * k)
+            .addScaledVector(up, (sp.hot[1] - H / 2) * k);
         quad.visible = true;
     }
 

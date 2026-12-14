@@ -162,7 +162,7 @@ function addUtensils(game, noodles) {
     f.addBinding(UTENSIL, 'forkReach', { label: 'fork reach', min: 0.02, max: 0.2 });
     f.addBinding(UTENSIL, 'spoonRadius', { label: 'spoon radius', min: 0.04, max: 0.35 });
     f.addBinding(UTENSIL, 'sauceFade', { label: 'spoon thins sauce', min: 0, max: 1 });
-    f.addBinding(UTENSIL, 'trashEdge', { label: 'trash: window edge width', min: 0.01, max: 0.15 });
+    f.addBinding(UTENSIL, 'trashEdge', { label: 'trash: window edge width', min: 0.01, max: 0.25 });
     f.addBinding(UTENSIL, 'trashTime', { label: 'trash: fly-off time (s)', min: 0.15, max: 1.5 });
     f.addBinding(CUTLERY, 'color', { label: 'steel colour' });
     f.addBinding(CUTLERY, 'bright', { label: 'steel brightness', min: 0.6, max: 2 });

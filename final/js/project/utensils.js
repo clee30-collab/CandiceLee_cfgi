@@ -38,7 +38,7 @@ export const UTENSIL = {
     knifeZ: 0.4,       // ...and how far down (its end in line with theirs, near the bottom)
     // the trash: holding food in the fork or spoon, click the very edge of
     // the window and it's sucked off the screen that way (gone for good)
-    trashEdge: 0.035,  // how wide the edge zone is (part of the window's smaller side; never under 20 px)
+    trashEdge: 0.09,   // how wide the edge zone is (part of the window's smaller side; never under 50 px; was 0.035)
     trashTime: 0.5,    // seconds it takes to fly off
 };
 
@@ -400,10 +400,14 @@ export class Utensils {
     // which edge of the window a click is at (null: not at one)
     atEdge(e) {
         const W = innerWidth, H = innerHeight;
-        const m = Math.max(20, Math.min(W, H) * UTENSIL.trashEdge);
-        const d = [[e.clientX, -1, 0], [W - e.clientX, 1, 0], [e.clientY, 0, -1], [H - e.clientY, 0, 1]];
+        const m = Math.max(50, Math.min(W, H) * UTENSIL.trashEdge);
+        // (the tray covers the window's left edge: there, the zone starts
+        // at the tray's right side instead)
+        const tray = document.getElementById('tray')?.getBoundingClientRect();
+        const left = tray && tray.width && tray.left < 40 ? tray.right : 0;
+        const d = [[e.clientX - left, -1, 0], [W - e.clientX, 1, 0], [e.clientY, 0, -1], [H - e.clientY, 0, 1]];
         let best = null;
-        for (const [dist, dx, dy] of d) if (dist <= m && (!best || dist < best[0])) best = [dist, dx, dy];
+        for (const [dist, dx, dy] of d) if (dist >= 0 && dist <= m && (!best || dist < best[0])) best = [dist, dx, dy];
         return best && { dx: best[1], dy: best[2] };
     }
     // start the food flying off past that edge, like a vacuum: slow at

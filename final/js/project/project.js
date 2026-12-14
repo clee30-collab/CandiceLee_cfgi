@@ -790,8 +790,13 @@ export const REST = {
 // how the peas feel: heavier, grippy, not skating like on glass. Set over
 // the shared pea settings when the project starts (the mini game keeps its own)
 export const PEA_FEEL = {
-    damping: 7,     // slows rolling peas (was 4)
-    friction: 1.5,  // steady braking on whatever they lie on; slow peas stop dead (was none)
+    damping: 8,     // slows rolling peas (was 4, then 7)
+    friction: 2.5,  // steady braking on whatever they lie on; slow peas stop dead (was none, then 1.5)
+    // in the bowl: grippier still, so peas cling to its sloped sides instead
+    // of all rolling to the bottom (they hold on a slope up to about
+    // bowlFriction / 6.4: 4 = the steeper part of the wall still lets go)
+    bowlFriction: 4,
+    bowlDamping: 14,
     stiffness: 2.5, // how hard touching peas push apart (was 6: lower = no jumpy shoving)
     bounce: 0.05,   // how much a dropped pea springs back up (was 0.25)
     // a pea squeezed by several others gets a share of their pushes, not the
@@ -810,15 +815,17 @@ function addResting(game) {
     state.afterTilt = (fn) => state.late.push(fn);
 
     const feel = () => {
-        game.params.peas.damping = PEA_FEEL.damping;
+        const bowl = game.plate?.type === 'bowl';
+        game.params.peas.damping = bowl ? PEA_FEEL.bowlDamping : PEA_FEEL.damping;
         game.params.peas.stiffness = PEA_FEEL.stiffness;
-        peas.u.friction.value = PEA_FEEL.friction;
+        peas.u.friction.value = bowl ? PEA_FEEL.bowlFriction : PEA_FEEL.friction;
         peas.u.bounce.value = PEA_FEEL.bounce;
         peas.u.shareContacts.value = PEA_FEEL.share;
     };
     feel();
 
     game.onFrame((dt) => {
+        feel(); // (the bowl has its own; a few numbers, every frame)
         const tilted = peas.u.tiltSlope.value.lengthSq() > 1e-8;
         const moving = pointer.down || tilted || state.busy.some((fn) => fn());
         state.quiet = (!REST.on || moving) ? 0 : state.quiet + dt;
@@ -844,6 +851,8 @@ function addResting(game) {
     const pf = pane.kitchen.addFolder({ title: 'pea feel', expanded: false });
     pf.addBinding(PEA_FEEL, 'damping', { label: 'rolling damping', min: 0, max: 20 });
     pf.addBinding(PEA_FEEL, 'friction', { min: 0, max: 6 });
+    pf.addBinding(PEA_FEEL, 'bowlFriction', { label: 'bowl: friction', min: 0, max: 10 });
+    pf.addBinding(PEA_FEEL, 'bowlDamping', { label: 'bowl: rolling damping', min: 0, max: 30 });
     pf.addBinding(PEA_FEEL, 'stiffness', { label: 'push apart', min: 0.5, max: 10 });
     pf.addBinding(PEA_FEEL, 'bounce', { min: 0, max: 0.6 });
     pf.addBinding(PEA_FEEL, 'share', { label: 'crowd push share', min: 0, max: 1 });

@@ -72,7 +72,8 @@ export function start(game) {
     addPaperPlate(game);
     addBowl(game);
     if (SHOW_LOGO) addStain(game).catch((err) => console.warn('title stain:', err));
-    if (!SHOW_SERVE) document.getElementById('serve')?.style.setProperty('display', 'none');
+    if (SHOW_SERVE) addServe(game);
+    else document.getElementById('serve')?.style.setProperty('display', 'none');
     // the controls panel is hidden for now (set SHOW_PANEL to true to bring it back)
     if (!SHOW_PANEL) document.getElementById('pane')?.style.setProperty('display', 'none');
     // no plate tilting in the project: the tilt keys (WASD / arrows) are
@@ -114,6 +115,8 @@ export function start(game) {
     utensils.anchovies = addAnchovies(game, rest, guard, utensils.rice, utensils.jellos.fence);
     utensils.anchovies.jellos = utensils.jellos; // (anchovies lie on jellos put down before them)
     utensils.onions = addGreenOnions(game, rest, guard, utensils.rice, utensils.jellos.fence);
+    trayIcons(); // pictures instead of text on the plate and food buttons (after every button is set up)
+    hideLoading(); // the white "loading" screen goes once all of this is on screen
     utensils.onions.jellos = utensils.jellos; // (onions lie on jellos put down before them)
     // rice put down on these lies on top of them
     utensils.rice.foodTops = () => [utensils.anchovies.tops, utensils.onions.tops];
@@ -212,11 +215,11 @@ export const SAUCE_LOOK = {
 };
 // the pesto brush (see addSauceLook): oil wash + solid bits
 // the Tweakpane controls panel: hidden until it's wanted again
-const SHOW_PANEL = true;
+const SHOW_PANEL = false;
 // tilting the plate with WASD / the arrow keys (off in the project for now)
 const CAN_TILT = false;
 // the serve button (off for now: set to true to bring it back)
-const SHOW_SERVE = false;
+const SHOW_SERVE = true;
 // the red wine stain title / logo, top right (off for now: true brings it back)
 const SHOW_LOGO = false;
 
@@ -1042,6 +1045,195 @@ function addBowl(game) {
 
     const copy = f.addButton({ title: 'copy bowl settings' });
     copy.on('click', () => copySettings(copy, 'BOWL', BOWL, 'bowl.js'));
+}
+
+// ---- plate and food buttons show a picture instead of a text label.
+// The chosen one gets a white outline that follows the picture's shape.
+// (The food pictures are the game's own models, posed and rendered on
+// their own: noodles in a nest, three anchovies, green onion stalks + rings.)
+// (Only the project: style.css is shared with the mini game, so the look
+// is added here.) Pictures live in assets/project/icons/
+const TRAY_ICONS = {
+    '[data-plate="dinner"]': 'dinner.png',
+    '[data-plate="bowl"]': 'bowl.png',
+    '[data-plate="paper"]': 'paper.png',
+    '[data-plate="platter"]': 'platter.png',
+    '[data-food="peas"]': 'peas.png',
+    '[data-food="sauce"][data-color="ketchup"]': 'ketchup.png',
+    '[data-food="sauce"][data-color="mustard"]': 'mustard.png',
+    '[data-food="sauce"][data-color="pesto"]': 'pesto.png',
+    '[data-food="noodles"]': 'noodles.png',
+    '[data-food="rice"]': 'rice.png',
+    '[data-food="jello"]': 'jello.png',
+    '[data-food="anchovy"]': 'anchovy.png',
+    '[data-food="greenonion"]': 'greenonion.png',
+};
+const OUTLINE = 3;    // px of white around the chosen plate
+const ICON_SIZE = 78; // px per button (two fill the tray's width)
+function trayIcons() {
+    const style = document.createElement('style');
+    const o = OUTLINE;
+    style.textContent = `
+        #tray .slots { grid-template-columns: repeat(auto-fill, ${ICON_SIZE}px); }
+        #tray button.tray-icon {
+            width: ${ICON_SIZE}px;
+            height: ${ICON_SIZE}px;
+            background: none;
+            padding: ${o + 1}px;
+            border-radius: 0;
+        }
+        /* the chosen food: a white square behind its picture */
+        #tray button.tray-icon[data-food] { padding: 6px; }
+        #tray button.tray-icon[data-food][aria-pressed="true"] { background: #fff; }
+        #tray button.tray-icon img {
+            display: block;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            pointer-events: none;
+        }
+        #tray button.tray-icon[aria-pressed="true"] { box-shadow: none; }
+        #tray button.tray-icon[data-plate][aria-pressed="true"] img {
+            filter: drop-shadow(${o}px 0 0 #fff) drop-shadow(-${o}px 0 0 #fff)
+                    drop-shadow(0 ${o}px 0 #fff) drop-shadow(0 -${o}px 0 #fff);
+        }
+        #tray button.tray-icon:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+    `;
+    document.head.appendChild(style);
+    for (const [selector, file] of Object.entries(TRAY_ICONS)) {
+        const btn = document.querySelector(selector);
+        if (!btn) continue;
+        const label = btn.textContent.trim();
+        const img = document.createElement('img');
+        img.src = `assets/project/icons/${file}`;
+        img.alt = '';
+        btn.replaceChildren(img);
+        btn.classList.add('tray-icon');
+        btn.setAttribute('aria-label', label); // screen readers still hear the name
+        btn.title = label; // and it shows on hover
+    }
+}
+
+// ---- the white "loading" screen (in index.html) covers the page until the
+// project is set up, its tray pictures have loaded and the scene has drawn
+// a few frames, so the plain page underneath never flashes on screen
+async function hideLoading() {
+    const screen = document.getElementById('loading');
+    if (!screen) return;
+    const pics = [...document.querySelectorAll('#tray img')];
+    await Promise.all(pics.map((img) => img.decode().catch(() => {})));
+    for (let i = 0; i < 3; i++) await new Promise((r) => requestAnimationFrame(r));
+    screen.classList.add('gone');
+    setTimeout(() => screen.remove(), 400);
+}
+
+// ---- serve: a white button at the very bottom of the tray that saves a
+// picture of the plate and the food on it (seen from straight above), on
+// plain white. Anything outside the plate's edge (the table, food on the
+// table, a noodle hanging over the rim) is cut away.
+// (Replaces the mini game's "served" screen in the project only.)
+const SERVE_SIZE = 2048; // px along the picture's longer side
+function addServe(game) {
+    const btn = document.getElementById('serve');
+    if (!btn) return;
+    const style = document.createElement('style');
+    style.textContent = `
+        #tray-surface { display: flex; flex-direction: column; }
+        #tray #serve {
+            margin-top: auto;           /* pushed to the very bottom of the tray */
+            width: 100%;
+            height: 44px;
+            background: #fff;
+            color: #111;
+            border-radius: 0;
+            flex: none;
+        }
+    `;
+    document.head.appendChild(style);
+    // always usable while there's a plate (the mini game only allows it
+    // once a utensil has been picked up)
+    const enable = () => { if (btn.disabled && window.food?.plate) btn.disabled = false; };
+    new MutationObserver(enable).observe(btn, { attributes: true, attributeFilter: ['disabled'] });
+    enable();
+    // caught on the tray, before the mini game's own serve click
+    document.getElementById('tray').addEventListener('click', (e) => {
+        if (e.target !== btn) return;
+        e.stopPropagation();
+        if (!btn.disabled) savePlatePicture(game).catch((err) => console.warn('serve:', err));
+    }, true);
+}
+
+async function savePlatePicture(game) {
+    const food = window.food, plate = food?.plate;
+    if (!plate) return;
+    const { renderer, scene } = game;
+    // the plate's footprint, seen from above
+    plate.group.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(plate.body);
+    const c = box.getCenter(new THREE.Vector3());
+    const w = (box.max.x - box.min.x) * 1.02, d = (box.max.z - box.min.z) * 1.02;
+    const W = Math.round(w >= d ? SERVE_SIZE : SERVE_SIZE * w / d), H = Math.round(w >= d ? SERVE_SIZE * d / w : SERVE_SIZE);
+    const cam = new THREE.OrthographicCamera(-w / 2, w / 2, d / 2, -d / 2, 0.01, 20);
+    cam.up.set(0, 0, -1);
+    cam.position.set(c.x, box.max.y + 5, c.z);
+    cam.lookAt(c.x, c.y, c.z);
+    cam.updateMatrixWorld();
+
+    // pause the game for a moment and remember everything we change
+    renderer.setAnimationLoop(null);
+    const size = renderer.getSize(new THREE.Vector2()), ratio = renderer.getPixelRatio();
+    const background = scene.background, seen = [];
+    scene.traverse((o) => { if (o.isMesh || o.isSprite || o.isPoints || o.isLine) seen.push([o, o.visible]); });
+    const under = (o, root) => { for (let p = o; p; p = p.parent) if (p === root) return true; return false; };
+    const grab = async () => createImageBitmap(await new Promise((r) => renderer.domElement.toBlob(r, 'image/png')));
+    let pic, mask;
+    try {
+        renderer.setPixelRatio(1);
+        renderer.setSize(W, H, false);
+        // 1. the plate and its food on white
+        const foodMeshes = [game.peas?.mesh, game.noodles?.mesh].filter(Boolean);
+        for (const [o] of seen) o.visible = o.visible && (under(o, plate.group) || foodMeshes.includes(o));
+        scene.background = new THREE.Color(60, 60, 60); // (bright enough to stay pure white after tone mapping)
+        renderer.render(scene, cam);
+        pic = await grab();
+        // 2. the plate alone, flat white on black: where the plate is
+        for (const [o, v] of seen) o.visible = v && under(o, plate.body);
+        scene.background = new THREE.Color(0, 0, 0);
+        scene.overrideMaterial = new THREE.MeshBasicNodeMaterial({ color: new THREE.Color(60, 60, 60) });
+        renderer.render(scene, cam);
+        mask = await grab();
+    } finally {
+        scene.overrideMaterial?.dispose();
+        scene.overrideMaterial = null;
+        scene.background = background;
+        for (const [o, v] of seen) o.visible = v;
+        renderer.setPixelRatio(ratio);
+        renderer.setSize(size.x, size.y, false);
+        renderer.setAnimationLoop(food.frame);
+    }
+    // 3. keep the picture where the plate is, white everywhere else
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const g = cv.getContext('2d', { willReadFrequently: true });
+    g.drawImage(mask, 0, 0);
+    const m = g.getImageData(0, 0, W, H).data;
+    g.drawImage(pic, 0, 0);
+    const img = g.getImageData(0, 0, W, H), px = img.data;
+    for (let i = 0; i < px.length; i += 4) {
+        const k = m[i] / 255;
+        for (let j = 0; j < 3; j++) px[i + j] = px[i + j] * k + 255 * (1 - k);
+        px[i + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    const t = new Date(), two = (n) => String(n).padStart(2, '0');
+    a.download = `plate ${t.getFullYear()}-${two(t.getMonth() + 1)}-${two(t.getDate())} ${two(t.getHours())}.${two(t.getMinutes())}.${two(t.getSeconds())}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
 // ---- rice: the tray's "rice" button now works (js/project/rice.js) ----

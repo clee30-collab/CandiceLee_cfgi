@@ -21,6 +21,24 @@
         .minigame-mode #title,
         .minigame-mode #tray,
         .minigame-mode:not(.tune-mode) #pane { display: none !important; }
+        /* project: a white "loading" screen over everything until the
+           project is ready (js/project/project.js removes it). Not in the
+           mini game. */
+        #loading {
+            position: fixed;
+            inset: 0;
+            z-index: 1000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: #fff;
+            color: #111;
+            font: 14px/1 Helvetica, Arial, sans-serif;
+            letter-spacing: 0.04em;
+            transition: opacity 0.35s ease;
+        }
+        #loading.gone { opacity: 0; pointer-events: none; }
+        .minigame-mode #loading { display: none !important; }
     </style>
     <link rel="stylesheet" href="style.css">
     <!-- the fonts the text printed on the plate uses -->
@@ -45,6 +63,7 @@
     </script>
 </head>
 <body>
+    <div id="loading">loading</div>
 
     <canvas id="stage"></canvas>
 
@@ -106,6 +125,8 @@
         function showError(msg) {
             var b = document.getElementById('badge');
             b.textContent = 'error: ' + msg;
+            var l = document.getElementById('loading');
+            if (l) l.remove(); // (so the error isn't hidden behind the loading screen)
         }
         window.addEventListener('error', function (e) { showError(e.message); });
         window.addEventListener('unhandledrejection', function (e) { showError(e.reason && e.reason.message || e.reason); });

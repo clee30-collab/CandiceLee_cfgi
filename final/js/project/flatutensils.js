@@ -15,12 +15,14 @@
 // picture (js/project/utensils.js).
 // ------------------------------------------------------------------
 import * as THREE from 'three/webgpu';
+import { CUTLERY } from './cutlery.js';
+import { metalKey } from './metaltex.js';
 
 export const FLAT_UTENSILS = {
     on: true,
-    shadow: 0.28,        // how dark the painted drop shadow is
-    shadowX: 0.03,       // where it falls (table units)
-    shadowZ: 0.04,
+    shadow: 0.8,         // how dark the painted drop shadow is (was 0.28: too faint)
+    shadowX: 0.012,      // where it falls (table units; was 0.03, 0.04: too far out)
+    shadowZ: 0.016,
     blur: 8,             // how soft (px in the picture)
     detail: 600,         // picture pixels per table unit
 };
@@ -39,7 +41,7 @@ export class FlatUtensils {
         const types = Object.keys(game.cards);
         const steel = game.params.steel;
         const paper = game.plate?.type === 'paper';
-        const key = JSON.stringify([FLAT_UTENSILS, types, steel.color, steel.roughness, paper, !!game.scene.environment]);
+        const key = JSON.stringify([FLAT_UTENSILS, types, steel.color, steel.roughness, CUTLERY.color, CUTLERY.bright, CUTLERY.roughness, metalKey(), paper, !!game.scene.environment]);
         if (key === this.key || this.baking) return;
         this.key = key;
         if (!FLAT_UTENSILS.on) { this.restore(); return; }

@@ -93,11 +93,28 @@ let plate = null; // the plate on the table (set by setPlate below)
 const plateExtent = () => plate?.extent ?? { x: 1, z: 1 };
 // utensils shift right if the plate is longer than the round ones
 const utensilShift = () => plateExtent().x - 1;
+// OPT-IN (game.fit.clearLeft): keep this many pixels on the left free (a
+// mode's tray). On a narrow window the camera backs off and slides over,
+// so the plate and the utensils shrink together into the space right of
+// it, instead of the plate going under the tray. 0 = off (as before)
+const fit = { clearLeft: 0, clearRight: 12 };
 function fitCamera() {
     const halfFov = THREE.MathUtils.degToRad(camera.fov / 2);
     const forHeight = plateExtent().z / (params.view.plateSize * Math.tan(halfFov));  // plate radius is 1
     const forWidth = (RIGHT_EDGE + utensilShift()) / (Math.tan(halfFov) * camera.aspect);  // keep utensils on screen
-    parallax.base.radius = Math.max(forHeight, forWidth);
+    let dist = Math.max(forHeight, forWidth), shift = 0;
+    if (fit.clearLeft > 0) {
+        const W = window.innerWidth;
+        const left = -plateExtent().x, right = RIGHT_EDGE + utensilShift(); // what has to fit (world x)
+        const room = Math.max(1, W - fit.clearLeft - fit.clearRight);    // where it fits (pixels)
+        // far enough back that all of it fits in the room
+        dist = Math.max(dist, (right - left) / room * W / 2 / (Math.tan(halfFov) * camera.aspect));
+        // then, if the plate's left edge would be under the tray, slide the view over
+        const perPixel = 2 * dist * Math.tan(halfFov) * camera.aspect / W;
+        shift = Math.min(0, left - (fit.clearLeft - W / 2) * perPixel);
+    }
+    parallax.base.radius = dist;
+    parallax.target.x = shift;
 }
 fitCamera();
 const look = new Look(renderer, scene, camera, params.look);
@@ -791,6 +808,7 @@ let soakTimer = 0;
 
 // mode code can run something every frame: game.onFrame((dt) => { ... })
 const frameHooks = [];
+const renderHooks = [];
 
 function frame() {
     const dt = Math.min(clock.getDelta(), 1 / 30);
@@ -832,6 +850,7 @@ function frame() {
     sauce.update(params.sauce.normalStrength, params.sauce.gloss);
 
     peas.step(renderer);          // GPU physics
+    for (const hook of renderHooks) hook(dt); // (OPT-IN: after the camera has moved this frame)
     look.render(renderer, scene, camera); // scene + photo filter
     metalTray?.tick();                    // the tray's grain flickers along
 }
@@ -847,10 +866,28 @@ fitTray();
 
 // the tray's polished metal (a small 3D render behind the buttons).
 // if it can't start, fall back to a plain silver colour
-createMetalTray(tray, HDRI_URL, params.tray, params.light, params.steel, params.look).then((t) => { metalTray = t; }).catch((err) => {
+createMetalTray(tray, HDRI_URL, params.tray, params.light, params.steel, params.look).then((t) => {
+    metalTray = t;
+    if (trayInScene) dropMetalTray();
+}).catch((err) => {
     console.warn('metal tray could not start', err);
-    tray.style.background = '#c9ccd0';
+    if (!trayInScene) tray.style.background = '#c9ccd0';
 });
+
+// OPT-IN: a mode that draws the tray as a real object in the scene (lit
+// and shadowed with the table) turns the separate tray render off
+let trayInScene = false;
+function dropMetalTray() {
+    if (!metalTray) return;
+    metalTray.renderer.domElement.remove();
+    metalTray.renderer.dispose();
+    metalTray = null; // (every other call to it is skipped from now on)
+}
+function useSceneTray() {
+    trayInScene = true;
+    tray.style.background = '';
+    dropMetalTray();
+}
 
 // ------------------------------------------------------------------
 // THE GAME API: what mode code (js/project/, js/minigame/) can use.
@@ -866,8 +903,13 @@ const game = {
     get plateExtent() { return plateExtent(); },
     fitCamera,
     resetTilt,
+    useSceneTray,
+    fit,
     filterKey,
     onFrame: (fn) => frameHooks.push(fn),
+    // runs right before the frame is drawn, after the camera has moved
+    // (for things lined up with the page, like the project's tray)
+    onBeforeRender: (fn) => renderHooks.push(fn),
     setPrompt: (text) => { document.getElementById('prompt').textContent = text; },
 };
 

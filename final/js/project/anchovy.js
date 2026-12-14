@@ -23,18 +23,20 @@ import * as THREE from 'three/webgpu';
 import {
     vec2, vec3, vec4, float, int, mix, clamp, select, sin, cos, floor, pow, sqrt, min, max,
     normalize, smoothstep, uniform, varying, attribute, instancedArray, instanceIndex,
-    modelViewMatrix, texture,
+    modelViewMatrix, texture, hash,
 } from 'three/tsl';
 import { MAP_N, MAP_HALF } from '../peas.js';
-import { dabAmount, paintCell, wipeCell } from './foodsauce.js';
+import { dabAmount, paintCell, wipeCell, sauceLook, smoothSauce } from './foodsauce.js';
 import { startFall, stepFall, tableToPlate, tiltChanged } from './tablefall.js';
+import { nextOrder } from './jello.js';
+import { foodTex, heightBump, lum, FOOD_TEX } from './foodtex.js';
 
 export const ANCHOVY = {
     // the random shape (each fish picks a value in each range)
     length: [0.5, 0.65],          // nose to tail tip
     depth: [0.042, 0.052],        // half the body's depth (back to belly), as it lies on its side
     thick: [0.55, 0.7],           // how thick it is, compared to the depth
-    head: [0.19, 0.24],           // how much of the length is head
+    head: [0.24, 0.28],           // how much of the length is head (was 0.19-0.24: the head photo came out squashed)
     tail: [0.84, 0.88],           // where the tail fin starts (0 = nose, 1 = tail tip)
     // the bends: three along the body
     bendMin: 8,                   // degrees
@@ -46,6 +48,11 @@ export const ANCHOVY = {
     flesh: '#c99a8c',             // the inside, where it's been cut
     scales: 0.6,                  // how strong the scale pattern is (0 = none)
     scaleSize: 1,                 // bigger = bigger scales
+    photoMetal: 0,                // how metal the photo skin is (0 = its own colours; 0.9 turned it dark grey: metal shows the room, not its colour)
+    photoShine: 0.35,             // the photo skin's roughness (lower = sharper shine)
+    gloss: 0.6,                   // a clear wet-looking coat over it: the shine (0 = none)
+    face: 0.75,                   // how strongly the head photo shows over the body photo (0 = not at all)
+    faceBlend: 'source-over',     // how it's blended on: source-over (normal), overlay, soft-light, multiply...
     // knife
     minCut: 0.12,                 // shortest piece a cut can leave (part of the fish's length)
     // sliding
@@ -56,6 +63,7 @@ export const ANCHOVY = {
     friction: 0.7,
     maxSpeed: 0.3,
     rim: 0.35,
+    droop: 0.4,                   // where it hangs off something (a jello's edge): how steeply it leans down (rise per length; small = stiffer)
     reach: 0.03,                  // a fork/spoon click this close to a piece still gets it
     forkSpin: 1,                  // held by the fork off-centre, it swings round behind as you move (0 = never turns, 1 = trails like a stick pulled by one end)
 };
@@ -205,6 +213,149 @@ function paintSkin() {
     return { skin, props: pr, scales };
 }
 
+// ---- the fish's photo skin, made once (CPU), read once per pixel (GPU) ----
+// Your anchovy body photo (assets/project/textures/anchovy.webp) with your
+// head photo (anchovyhead.png) blended onto its front, drawn into one
+// picture when the page loads. The fish shader then reads just this one
+// picture: no separate head and body photos to mix per pixel.
+//   x: along the whole fish, nose (0) to the tail fin's tip (1); the tail
+//      fin (TAIL_U..1) is your tail photo (anchovytail.jpg), the whole of
+//      it fitted to the fin, fading in from the body
+//   y: the back (top) down the side to the belly (bottom), the same both sides
+// FACE_VARIANTS strips stacked top to bottom, each a different square of
+// the body photo, so the fish don't all look alike.
+// The head photo is a side view, nose on the left, on white: each column is
+// cut out from the white and stretched from the back edge to the belly
+// edge, and laid on so that seen from above it's spread evenly (not
+// bulging round the eye). It fades out over the neck. Its strength and blend
+// mode are the "face" sliders (changing them redraws this picture once).
+const FACE_VARIANTS = 4, SKIN_W = 2048, SKIN_H = 256;
+const NECK = 0.84; // where the head photo's head ends (its right edge has white gaps)
+export const FACE_BLENDS = ['source-over', 'overlay', 'soft-light', 'hard-light', 'multiply', 'screen', 'luminosity', 'color'];
+function loadImg(src) {
+    return new Promise((ok) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ok(null); i.src = src; });
+}
+// the head photo, cut out and straightened (back to belly), as pixels
+function straightHead(img) {
+    const W = img.naturalWidth, H = img.naturalHeight;
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0);
+    const d = g.getImageData(0, 0, W, H).data;
+    // background: near-white and grey (the fish's silver highlights are
+    // inside its outline, found from the edges in, so they stay)
+    const bg = (x, y) => {
+        const i = (y * W + x) * 4, r = d[i], gg = d[i + 1], b = d[i + 2];
+        return d[i + 3] < 40 || (Math.min(r, gg, b) > 232 && Math.max(r, gg, b) - Math.min(r, gg, b) < 20);
+    };
+    const top = new Float32Array(W).fill(-1), bot = new Float32Array(W).fill(-1);
+    let nose = -1;
+    for (let x = 0; x < W; x++) {
+        let a = -1, b = -1;
+        for (let y = 0; y < H - 2; y++) if (!bg(x, y) && !bg(x, y + 1) && !bg(x, y + 2)) { a = y; break; }
+        for (let y = H - 1; y >= 2; y--) if (!bg(x, y) && !bg(x, y - 1) && !bg(x, y - 2)) { b = y; break; }
+        if (a >= 0 && b - a > 6) { top[x] = a; bot[x] = b; if (nose < 0) nose = x; }
+    }
+    if (nose < 0) return null;
+    const neck = Math.floor(W * NECK);
+    for (let x = nose + 1; x <= neck; x++) if (top[x] < 0) { top[x] = top[x - 1]; bot[x] = bot[x - 1]; }
+    // (smoothed outline: no wobbly edge)
+    const sm = (arr) => {
+        const o = arr.slice();
+        for (let x = nose; x <= neck; x++) {
+            let s = 0, n = 0;
+            for (let k = -5; k <= 5; k++) { const j = x + k; if (j >= nose && j <= neck) { s += arr[j]; n++; } }
+            o[x] = s / n;
+        }
+        return o;
+    };
+    const T = sm(top), B = sm(bot);
+    // sample at (fx 0 nose .. 1 neck, fy 0 back .. 1 belly), 2 px in from the edges (no white fringe)
+    return (fx, fy) => {
+        const sx = Math.min(neck, Math.round(nose + fx * (neck - nose)));
+        const a = T[sx] + 2, b = B[sx] - 2;
+        const sy = Math.min(H - 1, Math.max(0, Math.round(a + fy * (b - a))));
+        const i = (sy * W + sx) * 4;
+        return [d[i], d[i + 1], d[i + 2]];
+    };
+}
+function fishSkin() {
+    const cv = document.createElement('canvas');
+    cv.width = SKIN_W; cv.height = SKIN_H * FACE_VARIANTS;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#9aa3ad'; g.fillRect(0, 0, cv.width, cv.height); // (until the photos arrive)
+    const t = new THREE.CanvasTexture(cv);
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+    t.anisotropy = 4;
+    let body = null, head = null, tail = null, fin = null, drawnKey = '';
+    const draw = () => {
+        if (!body || !head) return;
+        const key = `${ANCHOVY.face}-${ANCHOVY.faceBlend}-${FOOD_TEX.anchovy.zoom}-${tail ? 1 : 0}`;
+        if (key === drawnKey) return;
+        drawnKey = key;
+        const hw = Math.round(HEAD_U * SKIN_W);                 // where the head ends
+        const bw = Math.round(TAIL_U * SKIN_W);                 // where the tail fin starts
+        // the tail fin: the whole tail photo fitted to the fin, its left edge
+        // fading in over the end of the body (no line where they meet)
+        if (tail && !fin) {
+            fin = document.createElement('canvas');
+            fin.width = SKIN_W; fin.height = SKIN_H;
+            const fg = fin.getContext('2d');
+            const fade = Math.round(SKIN_W * 0.03);
+            fg.drawImage(tail, bw - fade, 0, SKIN_W - bw + fade, SKIN_H);
+            fg.globalCompositeOperation = 'destination-in';
+            const ramp = fg.createLinearGradient(bw - fade, 0, bw + fade * 0.3, 0);
+            ramp.addColorStop(0, 'rgba(0,0,0,0)');
+            ramp.addColorStop(1, 'rgba(0,0,0,1)');
+            fg.fillStyle = ramp;
+            fg.fillRect(0, 0, SKIN_W, SKIN_H);
+        }
+        // the head, as its own layer (see-through past the neck)
+        const fadeA = Math.round(hw * 0.72), fadeB = Math.round(hw * 1.08);
+        const layer = document.createElement('canvas');
+        layer.width = SKIN_W; layer.height = SKIN_H;
+        const lg = layer.getContext('2d');
+        const im = lg.createImageData(SKIN_W, SKIN_H), o = im.data;
+        for (let x = 0; x < fadeB; x++) {
+            const fx = Math.min(1, x / hw);
+            const al = x < fadeA ? 1 : 1 - (x - fadeA) / (fadeB - fadeA);
+            const fa = al * al * (3 - 2 * al);
+            for (let y = 0; y < SKIN_H; y++) {
+                const fy = (1 - Math.cos((Math.PI * y) / (SKIN_H - 1))) / 2; // (spread evenly seen from above)
+                const [r, gg, b] = head(fx, fy);
+                const j = (y * SKIN_W + x) * 4;
+                o[j] = r; o[j + 1] = gg; o[j + 2] = b; o[j + 3] = 255 * fa;
+            }
+        }
+        lg.putImageData(im, 0, 0);
+        // each strip: a square of the body photo along the whole fish, then the head over it
+        const side = body.naturalHeight * Math.min(1, FOOD_TEX.anchovy.zoom ?? 1);
+        for (let k = 0; k < FACE_VARIANTS; k++) {
+            const sx = ((k + 0.5) / FACE_VARIANTS) * (body.naturalWidth - side);
+            const sy = (body.naturalHeight - side) / 2;
+            g.globalCompositeOperation = 'source-over';
+            g.globalAlpha = 1;
+            g.drawImage(body, sx, sy, side, side, 0, k * SKIN_H, bw, SKIN_H);
+            if (fin) g.drawImage(fin, 0, k * SKIN_H);
+            g.globalCompositeOperation = ANCHOVY.faceBlend;
+            g.globalAlpha = ANCHOVY.face;
+            g.drawImage(layer, 0, k * SKIN_H);
+        }
+        g.globalCompositeOperation = 'source-over';
+        g.globalAlpha = 1;
+        t.needsUpdate = true;
+    };
+    Promise.all([loadImg('assets/project/textures/anchovy.webp'), loadImg('assets/project/textures/anchovyhead.png'), loadImg('assets/project/textures/anchovytail.jpg')]).then(([b, h, tl]) => {
+        body = b;
+        tail = tl;
+        head = h && straightHead(h);
+        draw();
+    });
+    return { tex: t, draw };
+}
+
 // a tiling picture of overlapping fish scales (white = the scale's middle,
 // dark = its edge). Original, drawn here; swap for your own image if you like.
 function paintScales() {
@@ -298,10 +449,14 @@ export class Anchovies {
         this.shape = instancedArray(MAXP, 'vec4');       // depth, thickness, head, fin start
         this.sauce = instancedArray(MAXP * FS * FA, 'vec4'); // sauce on each piece's fish
         const tex = this.tex = paintSkin();
+        this.photoSkin = fishSkin();
         this.u = {
             flesh: uniform(new THREE.Color(ANCHOVY.flesh)),
             scales: uniform(ANCHOVY.scales),
             scaleSize: uniform(ANCHOVY.scaleSize),
+            photoMetal: uniform(ANCHOVY.photoMetal),
+            photoShine: uniform(ANCHOVY.photoShine),
+            gloss: uniform(ANCHOVY.gloss),
         };
 
         const raw = attribute('position', 'vec3');
@@ -352,18 +507,40 @@ export class Anchovies {
         const sc = texture(tex.scales, scaleUV).r;
         const onBody = smoothstep(HEAD_U, HEAD_U + 0.03, uv.x).mul(float(1).sub(smoothstep(TAIL_U - 0.04, TAIL_U, uv.x)));
         const scaleK = this.u.scales.mul(onBody);
-        const skinCol = skin.rgb.mul(mix(float(1), sc.mul(0.9).add(0.3), scaleK));
+        const skinCol0 = skin.rgb.mul(mix(float(1), sc.mul(0.9).add(0.3), scaleK));
+        // the photo skin (see fishSkin): body photo + head photo, blended
+        // once when the page loads; ONE read here. Each fish picks one of its
+        // strips. Along: nose to where the tail fin starts; around: from the
+        // back down each side to the belly
+        const ft = foodTex('anchovy');
+        const strip = varying(floor(hash(float(instanceIndex).add(3.1)).mul(FACE_VARIANTS)), 'vFishStrip');
+        const onPhoto = ft.u.amount; // (the whole fish now, tail fin included)
+        const skinUV = vec2(clamp(uv.x, 0, 1), strip.add(clamp(min(uv.y, float(1).sub(uv.y)).mul(2), 0.01, 0.99)).div(FACE_VARIANTS));
+        const photoCol = texture(this.photoSkin.tex, skinUV).rgb;
+        const skinCol = mix(skinCol0, photoCol, onPhoto);
+        const onHead = float(1).sub(smoothstep(HEAD_U - 0.05, HEAD_U + 0.01, uv.x));
         // sauce painted on it (rgb, how much): not shiny metal where it's on
-        const sIdx = int(clamp(s, 0, 1).mul(FS - 1).round()).mul(FA).add(int(around.mul(FA).round()).mod(FA));
-        const sv = varying(this.sauce.element(instanceIndex.mul(FS * FA).add(sIdx)), 'vFishSauce');
+        // (blended per pixel between its cells, so its edge is a smooth line)
+        const fBase = varying(float(instanceIndex.mul(FS * FA)), 'vFishSB');
+        const fPos = varying(vec2(clamp(s, 0, 1).mul(FS - 1), around.mul(FA)), 'vFishSP');
+        const sv = smoothSauce((i, j) => this.sauce.element(int(fBase.round()).add(i.mul(FA)).add(j)), fPos.x, fPos.y, FS, FA, true);
+        sv.at = vec2(fPos.x.mul(57 / (FS - 1)), fPos.y.mul(18 / FA)); // (pesto bits: ~0.01 cells, 18 around)
 
         const mat = new THREE.MeshPhysicalNodeMaterial();
         mat.positionNode = position;
-        mat.normalNode = nView;
-        mat.colorNode = mix(select(cap, vec3(this.u.flesh), skinCol), sv.rgb, sv.a);
-        mat.metalnessNode = select(cap, float(0), pr.r).mul(float(1).sub(sv.a));
+        // (bumps from the same picture's light and dark: no extra read)
+        mat.normalNode = heightBump(lum(photoCol).mul(ft.u.bump).mul(onPhoto).mul(0.0015).mul(onBody), nView);
+        // (the photo skin: its own colours, not metal, with a shine;
+        // the painted skin, only where there's no photo, keeps its metal)
+        const rough0 = mix(pr.g.add(float(1).sub(sc).mul(0.35).mul(scaleK).mul(float(1).sub(onPhoto))), this.u.photoShine, onPhoto);
+        const sl = sauceLook(select(cap, vec3(this.u.flesh), skinCol), select(cap, float(0.65), rough0), sv);
+        mat.colorNode = sl.color;
+        mat.metalnessNode = select(cap, float(0), mix(pr.r, this.u.photoMetal, onPhoto)).mul(float(1).sub(sl.amount)); // (sauce isn't metal)
+        // the shine: a clear coat over the photo (not the cut face or sauce)
+        mat.clearcoatNode = select(cap, float(0), this.u.gloss.mul(onPhoto)).mul(float(1).sub(sl.amount));
+        mat.clearcoatRoughnessNode = float(0.12);
         // the scale edges are a touch rougher, so they catch the light differently
-        mat.roughnessNode = mix(select(cap, float(0.65), pr.g.add(float(1).sub(sc).mul(0.35).mul(scaleK))), float(0.4), sv.a);
+        mat.roughnessNode = sl.roughness;
         mat.opacityNode = select(cap, float(1), skin.a);
         mat.alphaTest = 0.5;
         mat.side = THREE.DoubleSide;
@@ -383,9 +560,13 @@ export class Anchovies {
     get busy() { return this.moving || this.pieces.some((p) => p.held || p.escape); }
 
     apply() {
+        this.photoSkin.draw(); // (only redraws if the face sliders changed)
         this.u.flesh.value.set(ANCHOVY.flesh);
         this.u.scales.value = ANCHOVY.scales;
         this.u.scaleSize.value = ANCHOVY.scaleSize;
+        this.u.photoMetal.value = ANCHOVY.photoMetal;
+        this.u.photoShine.value = ANCHOVY.photoShine;
+        this.u.gloss.value = ANCHOVY.gloss;
     }
 
     reset(plate = this.game.plate) {
@@ -403,9 +584,13 @@ export class Anchovies {
         if (gx < 0 || gz < 0 || gx >= N || gz >= N) return -1;
         return gz * N + gx;
     }
-    floorAt(x, z) {
+    // (order: a piece's own; it also lies on jellos put down before it)
+    floorAt(x, z, order = 0) {
         const i = this.gridIndex(x, z);
-        return i < 0 ? 0 : this.guard.plateGrid[i] + this.rice.h[i];
+        if (i < 0) return 0;
+        const jello = order && this.jellos ? this.jellos.topBefore(x, z, order) : 0;
+        const rice = order ? this.rice.raisedBefore(i, order) : 0; // (rice put on food before it)
+        return this.guard.plateGrid[i] + this.rice.h[i] + Math.max(jello, rice);
     }
     onPlate(x, z) {
         const i = this.gridIndex(x, z);
@@ -479,7 +664,7 @@ export class Anchovies {
     place(worldPoint) {
         const L = this.toLocal(worldPoint);
         const p = this.newPiece(this.newFish(), 0, 1, L.x, L.z, Math.random() * Math.PI * 2);
-        if (p) { this.fitOnPlate(p); this.upload(); }
+        if (p) { p.order = nextOrder(); this.fitOnPlate(p); this.upload(); }
         return p;
     }
 
@@ -529,6 +714,8 @@ export class Anchovies {
             this.removePiece(p);
             const q1 = this.newPiece(fish, s0, at, 0, 0, rot);
             const q2 = this.newPiece(fish, at, s1, 0, 0, rot);
+            if (q1) q1.order = p.order;
+            if (q2) q2.order = p.order;
             // place each so its points stay where they were (minus the gap)
             for (const [q, sx, sz, sgn] of [[q1, ax, az, -1], [q2, bx, bz, 1]]) {
                 if (!q) continue;
@@ -558,11 +745,21 @@ export class Anchovies {
 
     // ---- fork / spoon ----
     // the piece under (or right next to) a click
+    // pieces on the table: where they are now, in the plate's frame (so
+    // the fork/spoon can find them and pick them back up)
+    syncTable() {
+        for (const p of this.pieces) {
+            if (!p.onTable || p.escape) continue;
+            const L = tableToPlate(this.guard, p.tx + p.midOff[0], 0, p.tz + p.midOff[1]);
+            p.x = L.x; p.z = L.z;
+        }
+    }
     findPiece(worldPoint) {
         const L = this.toLocal(worldPoint);
+        this.syncTable();
         let best = null, bestD = Infinity;
         for (const p of this.pieces) {
-            if (p.held || p.onTable) continue;
+            if (p.held || p.escape) continue;
             for (let i = 0; i <= 12; i++) {
                 const s = p.s0 + (p.s1 - p.s0) * i / 12;
                 const [x, z] = this.pointAt(p, s);
@@ -575,6 +772,7 @@ export class Anchovies {
     grab(worldPoint) {
         const p = this.findPiece(worldPoint);
         if (!p) return null;
+        if (p.onTable) { p.onTable = false; p.lift = 0; } // (picked up off the table)
         p.held = true;
         p.vx = p.vz = 0;
         // where along the fish the fork went in (it stays on the fork there)
@@ -607,9 +805,21 @@ export class Anchovies {
     }
     drop(p, worldPoint = null) {
         p.held = false;
+        p.order = nextOrder(); // (put down again: on top of whatever's there now)
         if (worldPoint) {
             const L = this.toLocal(worldPoint);
             if (this.onPlate(L.x, L.z)) { p.x = L.x; p.z = L.z; }
+            else {
+                // put down off the plate: it drops onto the table there
+                // (nudged out just clear of the rim if it would hang over it)
+                const [cx, cz] = this.pointAt(p, (p.s0 + p.s1) / 2);
+                p.midOff = [p.x - cx, p.z - cz];
+                startFall(this.game, p, { x: cx, y: (p.heldY ?? L.y) + p.fish.T, z: cz },
+                    (p.s1 - p.s0) * p.fish.L / 2, (x, z) => this.onPlate(x, z), this.pieces.filter((q) => q.onTable));
+                this.moving = true;
+                this.dirty = true;
+                return;
+            }
         }
         this.fitOnPlate(p);
         this.dirty = true;
@@ -618,7 +828,7 @@ export class Anchovies {
     // ---- sauce ----
     // sauce painted at plate-frame (x, z), radius r, colour c: onto the
     // upper side of every fish under it (wipe: the napkin takes it off)
-    sauceAt(x, z, r, c, wipe = false) {
+    sauceAt(x, z, r, c, wipe = false, pesto = 0) {
         for (const p of this.pieces) {
             if (p.held || p.onTable) continue;
             const f = p.fish;
@@ -636,7 +846,7 @@ export class Anchovies {
                     const amt = dabAmount(Math.hypot(px + sx * D * Math.cos(th) - x, pz + sz * D * Math.cos(th) - z), r);
                     if (amt <= 0) continue;
                     if (wipe) wipeCell(f.sauce, i * FA + j, amt);
-                    else { f.sauce ??= new Float32Array(FS * FA * 4); paintCell(f.sauce, i * FA + j, c, amt); }
+                    else { f.sauce ??= new Float32Array(FS * FA * 4); paintCell(f.sauce, i * FA + j, c, amt, pesto); }
                     changed = true;
                 }
             }
@@ -654,13 +864,17 @@ export class Anchovies {
         const onTable = this.pieces.filter((p) => p.onTable);
         for (const p of onTable) if (stepFall(p, dt)) { moving = true; this.dirty = true; }
         if (onTable.length && tiltChanged(this, this.guard)) this.dirty = true;
+        // the jellos under it moved or jiggled: redraw at their new height
+        const jv = this.jellos?.heightVer;
+        if (jv !== this.jelloVer) { this.jelloVer = jv; if (this.pieces.length) this.dirty = true; }
         for (const p of this.pieces) {
             if (p.held || p.onTable) continue;
             if (!ANCHOVY.slide) { p.vx = p.vz = 0; continue; }
             const [mx, mz] = this.pointAt(p, (p.s0 + p.s1) / 2);
             const d = 0.04, r = ANCHOVY.rim;
-            const gx = slope.x + r * (this.floorAt(mx + d, mz) - this.floorAt(mx - d, mz)) / (2 * d);
-            const gz = slope.y + r * (this.floorAt(mx, mz + d) - this.floorAt(mx, mz - d)) / (2 * d);
+            const o = p.order;
+            const gx = slope.x + r * (this.floorAt(mx + d, mz, o) - this.floorAt(mx - d, mz, o)) / (2 * d);
+            const gz = slope.y + r * (this.floorAt(mx, mz + d, o) - this.floorAt(mx, mz - d, o)) / (2 * d);
             if (Math.hypot(p.vx, p.vz) < 1e-3 && Math.hypot(gx, gz) < ANCHOVY.stick) { p.vx = p.vz = 0; continue; }
             p.vx -= gx * ANCHOVY.gravity * dt;
             p.vz -= gz * ANCHOVY.gravity * dt;
@@ -714,12 +928,29 @@ export class Anchovies {
         return false;
     }
 
+    // a fish is a bit stiff: where it hangs off something higher (a jello's
+    // edge), it leans down at most `droop` instead of dropping straight down
+    // the side (which stretched it). Points are only ever raised, never pushed
+    // into what's under them. Then the bend at the bottom is rounded a little
+    stiffen(sp, first) {
+        const y = (i) => sp[(first + i) * 4 + 1];
+        const setY = (i, v) => { sp[(first + i) * 4 + 1] = v; };
+        const seg = (i, j) => Math.hypot(sp[(first + i) * 4] - sp[(first + j) * 4], sp[(first + i) * 4 + 2] - sp[(first + j) * 4 + 2]);
+        const k = ANCHOVY.droop;
+        for (let i = 1; i < SP; i++) setY(i, Math.max(y(i), y(i - 1) - k * seg(i, i - 1)));
+        for (let i = SP - 2; i >= 0; i--) setY(i, Math.max(y(i), y(i + 1) - k * seg(i, i + 1)));
+        for (let it = 0; it < 2; it++) for (let i = 1; i < SP - 1; i++) setY(i, Math.max(y(i), (y(i - 1) + y(i + 1)) / 2));
+    }
+
     // ---- to the GPU (and to the peas' cushion) ----
     upload() {
         this.dirty = false;
         const sp = this.spine.value.array, info = this.info.value.array, sh = this.shape.value.array;
         const filled = this.fence ? (this.filled ??= new Uint8Array(N * N)) : null;
         filled?.fill(0);
+        // how high it reaches at each grid point (rice put on it lies on top)
+        const tops = this.tops ??= new Float32Array(N * N);
+        tops.fill(0);
         for (const p of this.pieces) {
             const f = p.fish;
             let prevA = null, lastFloor = null;
@@ -742,21 +973,25 @@ export class Anchovies {
                     const L = tableToPlate(this.guard, x, thick + 0.001 + (p.lift ?? 0), z);
                     x = L.x; y = L.y; z = L.z;
                 } else {
-                    let floor = this.floorAt(x, z);
+                    let floor = this.floorAt(x, z, p.order);
                     if (!p.held) { if (this.onPlate(x, z)) lastFloor = floor; else if (lastFloor !== null) floor = lastFloor; }
                     y = p.held ? p.heldY + f.T : floor + thick + 0.001;
                 }
                 sp.set([x, y, z, a], (p.slot * SP + i) * 4);
                 // mark the grid where the fish lies (for the peas)
-                if (filled && !p.held && !p.onTable) {
-                    const r = this.halfDepth(f, s);
+                if (!p.held && !p.onTable) {
+                    const r = this.halfDepth(f, s), top = y + thick;
                     const g0x = Math.floor((x - r + HALF) / CELL), g1x = Math.ceil((x + r + HALF) / CELL);
                     const g0z = Math.floor((z - r + HALF) / CELL), g1z = Math.ceil((z + r + HALF) / CELL);
                     for (let gz = Math.max(0, g0z); gz <= Math.min(N - 1, g1z); gz++) for (let gx = Math.max(0, g0x); gx <= Math.min(N - 1, g1x); gx++) {
-                        if (Math.hypot(gx * CELL - HALF - x, gz * CELL - HALF - z) <= r) filled[gz * N + gx] = 1;
+                        if (Math.hypot(gx * CELL - HALF - x, gz * CELL - HALF - z) > r) continue;
+                        const k = gz * N + gx;
+                        if (filled) filled[k] = 1;
+                        if (top > tops[k]) tops[k] = top;
                     }
                 }
             }
+            if (!p.held && !p.onTable) this.stiffen(sp, p.slot * SP);
             info.set([p.s0, p.s1, (p.s0 > 1e-4 ? 1 : 0) + (p.s1 < 1 - 1e-4 ? 2 : 0), 0], p.slot * 4);
             // its fish's sauce (only when that changed, or the piece moved slot)
             if (p.sauceVer !== (f.sauceVer ?? 0) || p.sauceSlot !== p.slot) {

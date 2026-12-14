@@ -13,14 +13,13 @@
 // ------------------------------------------------------------------
 import * as THREE from 'three/webgpu';
 import { TessellateModifier } from 'three/addons/modifiers/TessellateModifier.js';
+import { metalTexture } from './metaltex.js';
 
 export const CUTLERY = {
     length: 1.0,        // fork and spoon, tip to end (the knife is a bit longer, as drawn)
     thick: 0.008,       // how thick the steel sheet is (thin, stamped)
-    shade: 0.35,        // soft light/dark sweeping along each piece, like polished steel
-    across: 0.05,       // ...and a hint of it across (keep low: more looks like a tube)
     edge: 0.003,        // the thin bright edge where the sheet is cut
-    bowlDepth: 0.32,    // how deep the spoon's bowl dips (x its radius)
+    bowlDepth: 0.4,    // how deep the spoon's bowl dips (x its radius)
     rim: 0.035,         // how wide the spoon's rim is (x the bowl's radius)
     bend: 7,            // degrees the fork's and spoon's heads tip up from the handle, at the neck
     bendLength: 0.07,   // how long the curve of that bend is
@@ -32,12 +31,19 @@ export const CUTLERY = {
     // middle (the fork's and spoon's spots are at 0.03; the knife's is
     // UTENSIL.knifeZ in utensils.js)
     bottom: 0.95,
+    // the metal: shiny, with the spoons photo on it (js/project/metaltex.js)
+    color: '#b9bdc2',   // cool grey
+    bright: 1.3,        // reflections brighter than the room gives (1 = as is)
+    roughness: 0.5,     // shine: 0 = mirror, 1 = matte
 };
 
 // The shapes are traced from the three vector drawings (fork 01, spoon 02,
 // knife 03), in the drawings' own pixels: fork and spoon run from y 210
 // to 1882 (1672 px), the knife from 44. K turns pixels into table units.
 const K = () => CUTLERY.length / 1672;
+// the width (drawing px) the metal's pictures span, centred on each piece:
+// wide enough for the spoon's bowl (466 px), so nothing runs off the edge
+const UW0 = 480;
 
 // a thin flat sheet in the shape `s` (drawing pixels, tip toward -y), lying
 // on the table, with a hair of a bevel so the cut edge catches the light.
@@ -50,7 +56,7 @@ function sheet(s, mat, cx, curveSegments = 24) {
     geo.translate(-cx, -1046, 0);
     geo.scale(k, k, k);
     const pos = geo.attributes.position, uv = geo.attributes.uv;
-    for (let i = 0; i < pos.count; i++) uv.setXY(i, pos.getX(i) / (238 * k) + 0.5, pos.getY(i) / CUTLERY.length + 0.5);
+    for (let i = 0; i < pos.count; i++) uv.setXY(i, pos.getX(i) / (UW0 * k) + 0.5, pos.getY(i) / CUTLERY.length + 0.5);
     const m = new THREE.Mesh(geo, mat);
     m.rotation.x = Math.PI / 2; // lie flat: the shape's -y (tip) -> world -z
     m.position.y = t;
@@ -109,6 +115,7 @@ function finish(group, shift = 0, down = 0) {
 // 01: a straight bar, four square-ended tines cut into its top, the
 // slots ending in a little round dip
 export function buildFork(mat) {
+    mat = own(mat, 'fork', 0.1);
     const s = new THREE.Shape();
     const tines = [[492, 528], [558, 596], [626, 663], [693, 730]];
     const top = 210, slot = 447, dip = 13;
@@ -133,6 +140,7 @@ export function buildFork(mat) {
 
 // 02: a round bowl on a straight bar; the bowl dips down into a hollow
 export function buildSpoon(mat) {
+    mat = own(mat, 'spoon', 0.5);
     const cx = 627.5, cy = 443, R = 233, join = cy + Math.sqrt(R * R - 117.5 * 117.5);
     const s = new THREE.Shape();
     s.moveTo(745, join);
@@ -154,9 +162,10 @@ export function buildSpoon(mat) {
     const k = K(), r = rIn * k, d = r * CUTLERY.bowlDepth;
     const Rs = (r * r + d * d) / (2 * d), th = Math.asin(r / Rs);
     const cap = new THREE.SphereGeometry(Rs, 192, 24, 0, Math.PI * 2, Math.PI - th, th);
-    // (its own curve is the shading: point its uv at the flat middle of the normal map)
-    const flatV = (Math.PI - 0.5) / (1.4 * Math.PI);
-    for (let i = 0; i < cap.attributes.uv.count; i++) cap.attributes.uv.setXY(i, 0.5, flatV);
+    // (uv laid on like the flat sheet's, from above, so the worn metal runs
+    // on into the hollow without a seam)
+    const cp = cap.attributes.position, bz = (cy - 1046) * k;
+    for (let i = 0; i < cap.attributes.uv.count; i++) cap.attributes.uv.setXY(i, cp.getX(i) / (UW0 * k) + 0.5, (cp.getZ(i) + bz) / CUTLERY.length + 0.5);
     const bowl = new THREE.Mesh(cap, mat);
     const rimY = d + CUTLERY.thick;
     bowl.position.set(0, rimY + Rs * Math.cos(th), (cy - 1046) * k);
@@ -169,6 +178,7 @@ export function buildSpoon(mat) {
 // 03: a straight back on the right, the edge sweeping up from the handle
 // on the left to the point at the top right
 export function buildKnife(mat) {
+    mat = own(mat, 'knife', 0.9);
     const s = new THREE.Shape();
     s.moveTo(762, 44);
     roundEnd(s, 644, 762, 526, 1775, 105);
@@ -194,30 +204,35 @@ export function restyleCutlery(game, mat) {
     }
 }
 
-// the steel, following the steel colour/roughness sliders
-// (with a soft normal map: each piece is almost flat, but a very gentle
-// warp along it sweeps the room's reflection from light to dark, the way
-// thin polished steel looks in the photo)
+// the metal: shiny (the steel colour/roughness sliders) with the metal
+// photo (js/project/metaltex.js) laid once along each piece, its own part
+// of the photo per piece. Nothing else (no painted wear, bumps or bending)
 export function cutlerySteel(game) {
-    const p = game.params.steel;
-    const mat = new THREE.MeshPhysicalMaterial({ color: p.color, metalness: 1, roughness: p.roughness, side: THREE.DoubleSide });
-    const W = 32, H = 128, d = new Uint8Array(W * H * 4);
-    for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
-        const u = (i + 0.5) / W * 2 - 1, v = (j + 0.5) / H;
-        const sx = u * CUTLERY.across;
-        const sy = Math.sin(v * Math.PI * 1.4 + 0.5) * CUTLERY.shade;
-        const l = Math.hypot(sx, sy, 1), o = (j * W + i) * 4;
-        d[o] = (sx / l * 0.5 + 0.5) * 255; d[o + 1] = (sy / l * 0.5 + 0.5) * 255; d[o + 2] = (1 / l * 0.5 + 0.5) * 255; d[o + 3] = 255;
-    }
-    const nm = new THREE.DataTexture(d, W, H);
-    nm.wrapS = nm.wrapT = THREE.ClampToEdgeWrapping;
-    nm.magFilter = nm.minFilter = THREE.LinearFilter;
-    nm.needsUpdate = true;
-    mat.normalMap = nm;
-    const want = new THREE.Color();
+    const C = CUTLERY;
+    const all = [];
+    const make = (at) => {
+        const mat = new THREE.MeshPhysicalMaterial({ metalness: 1, roughness: C.roughness, side: THREE.DoubleSide });
+        mat.color.set(C.color).multiplyScalar(C.bright);
+        // (uv: across the piece 0..1 over UW0 drawing px, along it 0..1 over 1672)
+        if (at !== null) mat.map = metalTexture(UW0 / 1672, at);
+        all.push(mat);
+        return mat;
+    };
+    const mat = make(null);
+    // each piece its own material (buildFork / buildSpoon / buildKnife ask)
+    const pieces = {};
+    mat.userData.piece = (name, at) => (pieces[name] ??= make(at));
+    const look = () => `${C.color}-${C.bright}`;
+    let shown = look();
     game.onFrame?.(() => {
-        if (!mat.color.equals(want.set(p.color))) mat.color.set(p.color);
-        mat.roughness = p.roughness;
+        const changed = look() !== shown;
+        shown = look();
+        for (const m of all) {
+            if (changed) m.color.set(C.color).multiplyScalar(C.bright);
+            m.roughness = C.roughness;
+        }
     });
     return mat;
 }
+// this piece's own material, if `mat` is the metal
+const own = (mat, name, at) => mat.userData?.piece?.(name, at) ?? mat;

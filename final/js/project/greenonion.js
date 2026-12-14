@@ -26,12 +26,14 @@
 // ------------------------------------------------------------------
 import * as THREE from 'three/webgpu';
 import {
-    vec3, float, int, clamp, mix, select, sin, cos, normalize, smoothstep, uniform, varying, attribute,
-    instancedArray, instanceIndex, modelViewMatrix, vec4, pow,
+    vec2, vec3, float, int, clamp, mix, select, sin, cos, normalize, smoothstep, uniform, varying, attribute,
+    instancedArray, instanceIndex, modelViewMatrix, vec4, pow, abs, hash,
 } from 'three/tsl';
 import { MAP_N, MAP_HALF } from '../peas.js';
-import { dabAmount, paintCell, wipeCell } from './foodsauce.js';
+import { dabAmount, paintCell, wipeCell, sauceLook, smoothSauce } from './foodsauce.js';
 import { startFall, stepFall, tableToPlate, tiltChanged } from './tablefall.js';
+import { nextOrder } from './jello.js';
+import { foodTex, photoColor, photoTint, photoBump, place } from './foodtex.js';
 
 export const GREEN_ONION = {
     length: [0.26,0.32],
@@ -146,10 +148,21 @@ export class GreenOnions {
         const t = varying(mix(C.z, C.w, u), 'vOnionT');
         const face = varying(kind, 'vOnionKind');
         const around = varying(phi, 'vOnionPhi');
-        const green = D.xyz.mul(mix(float(1), float(0.82), smoothstep(0.65, 1, t))); // a touch darker at the tip
-        const skin = mix(vec3(this.u.ivory), green, smoothstep(0, this.u.ivoryPart, t));
-        // faint lines along the outside
-        const lines = float(1).sub(pow(sin(around.mul(14)), 2).mul(0.08));
+        // the green onion photo (js/project/foodtex.js): its streaks run
+        // along the onion, wrapped once around it; the ivory root end keeps
+        // the photo's light and dark in ivory
+        const ot = foodTex('greenOnion');
+        // (along: the whole onion = the picture's width; around: folded back
+        // at the far side, at the same scale, so it's never stretched or repeated)
+        const psiF = varying(phi.sub(D.w).div(TAU), 'vOnionPsiT');
+        const fold = abs(psiF.sub(psiF.floor()).mul(2).sub(1));
+        const arcK = varying(R.mul(Math.PI).div(0.29), 'vOnionArc'); // (half the way round / the onion's length)
+        const oRnd = varying(vec2(hash(D.w.add(1.3)), hash(D.w.add(4.1))), 'vOnionTR');
+        const oUV = place('greenOnion', vec2(clamp(t, 0, 1), fold.mul(arcK)), vec2(1, arcK), oRnd);
+        const green = photoColor('greenOnion', oUV, D.xyz).mul(mix(float(1), float(0.82), smoothstep(0.65, 1, t))); // a touch darker at the tip
+        const skin = mix(photoTint('greenOnion', oUV, vec3(this.u.ivory)), green, smoothstep(0, this.u.ivoryPart, t));
+        // faint lines along the outside (the photo has its own)
+        const lines = mix(float(1).sub(pow(sin(around.mul(14)), 2).mul(0.08)), float(1), ot.u.amount);
         const isOut = face.lessThan(0.5), isIn = face.greaterThan(0.5).and(face.lessThan(1.5));
         const col0 = select(isOut, skin.mul(lines),
             select(isIn, mix(skin, vec3(this.u.ivory), 0.25), mix(skin, vec3(this.u.ivory), 0.12).mul(0.9)));
@@ -157,15 +170,18 @@ export class GreenOnions {
         // (looked up per pixel: the tube has corners only at its two ends)
         const psiV = varying(phi.sub(D.w).div(TAU), 'vOnionPsi');
         const baseV = varying(float(instanceIndex.mul(OT * OA)), 'vOnionBase');
-        const sIdx = int(clamp(t, 0, 1).mul(OT - 1).round()).mul(OA).add(int(psiV.sub(psiV.floor()).mul(OA).round()).mod(OA));
-        const sv = this.sauce.element(int(baseV.round()).add(sIdx));
-        const col = mix(col0, sv.rgb, sv.a);
+        // (blended between its cells, so its edge is a smooth line)
+        const sv = smoothSauce((i, j) => this.sauce.element(int(baseV.round()).add(i.mul(OA)).add(j)),
+            clamp(t, 0, 1).mul(OT - 1), psiV.sub(psiV.floor()).mul(OA), OT, OA, true);
+        sv.at = vec2(clamp(t, 0, 1).mul(29), psiV.sub(psiV.floor()).mul(20)); // (pesto bits: ~0.01 cells, 20 around)
+        const sl = sauceLook(col0, select(isOut, float(0.38), select(isIn, float(0.28), float(0.5))), sv);
+        const col = sl.color;
 
         const mat = new THREE.MeshStandardNodeMaterial();
         mat.positionNode = position;
-        mat.normalNode = nView;
+        mat.normalNode = photoBump('greenOnion', oUV, nView, 0.0012);
         mat.colorNode = col;
-        mat.roughnessNode = select(isOut, float(0.38), select(isIn, float(0.28), float(0.5)));
+        mat.roughnessNode = sl.roughness;
         mat.metalness = 0;
         mat.side = THREE.DoubleSide;
         void isEdge;
@@ -201,9 +217,13 @@ export class GreenOnions {
         if (gx < 0 || gz < 0 || gx >= N || gz >= N) return -1;
         return gz * N + gx;
     }
-    floorAt(x, z) {
+    // (order: a piece's own; it also lies on jellos put down before it)
+    floorAt(x, z, order = 0) {
         const i = this.gridIndex(x, z);
-        return i < 0 ? 0 : this.guard.plateGrid[i] + this.rice.h[i];
+        if (i < 0) return 0;
+        const jello = order && this.jellos ? this.jellos.topBefore(x, z, order) : 0;
+        const rice = order ? this.rice.raisedBefore(i, order) : 0; // (rice put on food before it)
+        return this.guard.plateGrid[i] + this.rice.h[i] + Math.max(jello, rice);
     }
     onPlate(x, z) {
         const i = this.gridIndex(x, z);
@@ -242,7 +262,7 @@ export class GreenOnions {
         };
         this.placed++;
         const p = this.newPiece({ onion, t0: 0, t1: 1, a0: 0, a1: TAU, x: L.x, z: L.z, yaw: Math.random() * TAU });
-        if (p) { this.fitOnPlate(p); this.upload(); }
+        if (p) { p.order = nextOrder(); this.fitOnPlate(p); this.upload(); }
         return p;
     }
 
@@ -352,7 +372,7 @@ export class GreenOnions {
         this.removePiece(p);
         for (const [t0, t1, sgn] of parts) {
             const mid = ((t0 + t1) / 2 - (base.t0 + base.t1) / 2) * base.onion.L;
-            const q = this.newPiece({ onion: base.onion, t0, t1, a0: base.a0, a1: base.a1, yaw: base.yaw, aoff: base.aoff,
+            const q = this.newPiece({ onion: base.onion, t0, t1, a0: base.a0, a1: base.a1, yaw: base.yaw, aoff: base.aoff, order: base.order,
                 x: base.x + dx * (mid + sgn * gap / 2), z: base.z + dz * (mid + sgn * gap / 2) });
             if (q) this.maybeTip(q);
         }
@@ -401,7 +421,7 @@ export class GreenOnions {
             const push = base.stand ? 0.006 : R * 1.1; // (lying halves: side by side, not overlapping)
             let q0 = x, q1 = y, aoff = base.aoff;
             if (roll && !base.stand) { const shift = -Math.PI / 2 - mid; q0 += shift; q1 += shift; aoff += shift; } // rolls onto its back
-            this.newPiece({ onion: base.onion, t0: base.t0, t1: base.t1, a0: q0, a1: q1, yaw: base.yaw, stand: base.stand, aoff,
+            this.newPiece({ onion: base.onion, t0: base.t0, t1: base.t1, a0: q0, a1: q1, yaw: base.yaw, stand: base.stand, aoff, order: base.order,
                 x: base.x + nx * push, z: base.z + nz * push });
         }
         return true;
@@ -411,7 +431,7 @@ export class GreenOnions {
     // sauce painted at plate-frame (x, z), radius r, colour c: onto the
     // side of every piece facing up (a ring: its top edge; a half: its
     // inside too). wipe: the napkin takes it off
-    sauceAt(x, z, r, c, wipe = false) {
+    sauceAt(x, z, r, c, wipe = false, pesto = 0) {
         for (const p of this.pieces) {
             if (p.held || p.onTable) continue;
             const o = p.onion, R = o.R, Rm = R * (1 - o.wall / 2);
@@ -436,7 +456,7 @@ export class GreenOnions {
                     const amt = dabAmount(Math.hypot(px - x, pz - z), r);
                     if (amt <= 0) continue;
                     if (wipe) wipeCell(o.sauce, i * OA + j, amt);
-                    else { o.sauce ??= new Float32Array(OT * OA * 4); paintCell(o.sauce, i * OA + j, c, amt); }
+                    else { o.sauce ??= new Float32Array(OT * OA * 4); paintCell(o.sauce, i * OA + j, c, amt, pesto); }
                     changed = true;
                 }
             }
@@ -445,11 +465,21 @@ export class GreenOnions {
     }
 
     // ---- fork / spoon ----
+    // pieces on the table: where they are now, in the plate's frame (so
+    // the fork/spoon can find them and pick them back up)
+    syncTable() {
+        for (const p of this.pieces) {
+            if (!p.onTable || p.escape) continue;
+            const L = tableToPlate(this.guard, p.tx, 0, p.tz);
+            p.x = L.x; p.z = L.z;
+        }
+    }
     findPiece(worldPoint) {
         const L = this.toLocal(worldPoint);
+        this.syncTable();
         let best = null, bestD = Infinity;
         for (const p of this.pieces) {
-            if (p.held || p.onTable) continue;
+            if (p.held || p.escape) continue;
             for (const [x, z, r] of this.footprint(p)) {
                 const d = Math.hypot(x - L.x, z - L.z) - r - GREEN_ONION.reach;
                 if (d < 0 && d < bestD) { bestD = d; best = p; }
@@ -460,6 +490,7 @@ export class GreenOnions {
     grab(worldPoint) {
         const p = this.findPiece(worldPoint);
         if (!p) return null;
+        if (p.onTable) { p.onTable = false; p.lift = 0; } // (picked up off the table)
         p.held = true;
         p.vx = p.vz = 0;
         // where the fork went in, from the piece's middle (on the piece)
@@ -473,10 +504,12 @@ export class GreenOnions {
     // the spoon: every piece that's (even partly) inside its bowl
     grabArea(worldPoint, radius) {
         const L = this.toLocal(worldPoint);
+        this.syncTable();
         const got = [];
         for (const p of this.pieces) {
-            if (p.held || p.onTable) continue;
+            if (p.held || p.escape) continue;
             if (!this.footprint(p).some(([x, z, r]) => Math.hypot(x - L.x, z - L.z) < radius + r * 0.5)) continue;
+            if (p.onTable) { p.onTable = false; p.lift = 0; } // (scooped off the table)
             p.held = true;
             p.vx = p.vz = 0;
             // where it sits in the spoon (a little closer together, like a heap)
@@ -497,9 +530,12 @@ export class GreenOnions {
     // let go of a spoonful: each lands where it is in the spoon
     dropArea(list, worldPoint = null) {
         const L = worldPoint ? this.toLocal(worldPoint) : null;
+        const order = nextOrder(); // (put down again: on top of whatever's there now)
         for (const p of list) {
             p.held = false;
+            p.order = order;
             if (L && this.onPlate(L.x + p.offX, L.z + p.offZ)) { p.x = L.x + p.offX; p.z = L.z + p.offZ; }
+            else if (L) { p.x = L.x + p.offX; p.z = L.z + p.offZ; this.toTable(p); continue; } // (off the plate: onto the table)
             this.fitOnPlate(p);
         }
         this.dirty = true;
@@ -526,12 +562,22 @@ export class GreenOnions {
         p.heldY = L.y - p.onion.R;
         this.dirty = true;
     }
+    // put down off the plate (from the fork/spoon): drops onto the table
+    // there, nudged just clear of the rim if it would hang over it
+    toTable(p) {
+        const ext = p.stand ? p.onion.R : this.len(p) / 2 + p.onion.R;
+        startFall(this.game, p, { x: p.x, y: (p.heldY ?? 0.1) + p.onion.R, z: p.z }, ext, (x, z) => this.onPlate(x, z), this.pieces.filter((q) => q.onTable));
+        this.moving = true;
+        this.dirty = true;
+    }
     drop(p, worldPoint = null) {
         p.held = false;
         p.grip = null;
+        p.order = nextOrder(); // (put down again: on top of whatever's there now)
         if (worldPoint) {
             const L = this.toLocal(worldPoint);
             if (this.onPlate(L.x, L.z)) { p.x = L.x; p.z = L.z; }
+            else { this.toTable(p); return; }
         }
         this.fitOnPlate(p);
         this.dirty = true;
@@ -547,12 +593,16 @@ export class GreenOnions {
         const onTable = this.pieces.filter((p) => p.onTable);
         for (const p of onTable) if (stepFall(p, dt)) { moving = true; this.dirty = true; }
         if (onTable.length && tiltChanged(this, this.guard)) this.dirty = true;
+        // the jellos under it moved or jiggled: redraw at their new height
+        const jv = this.jellos?.heightVer;
+        if (jv !== this.jelloVer) { this.jelloVer = jv; this.dirty = true; }
         for (const p of this.pieces) {
             if (p.held || p.onTable) continue;
             if (!O.slide) { p.vx = p.vz = 0; continue; }
             const d = 0.04, r = O.rim;
-            const gx = slope.x + r * (this.floorAt(p.x + d, p.z) - this.floorAt(p.x - d, p.z)) / (2 * d);
-            const gz = slope.y + r * (this.floorAt(p.x, p.z + d) - this.floorAt(p.x, p.z - d)) / (2 * d);
+            const o = p.order;
+            const gx = slope.x + r * (this.floorAt(p.x + d, p.z, o) - this.floorAt(p.x - d, p.z, o)) / (2 * d);
+            const gz = slope.y + r * (this.floorAt(p.x, p.z + d, o) - this.floorAt(p.x, p.z - d, o)) / (2 * d);
             if (Math.hypot(p.vx, p.vz) < 1e-3 && Math.hypot(gx, gz) < O.stick) { p.vx = p.vz = 0; continue; }
             p.vx -= gx * O.gravity * dt;
             p.vz -= gz * O.gravity * dt;
@@ -599,6 +649,9 @@ export class GreenOnions {
         const A = this.A.value.array, B = this.B.value.array, C = this.C.value.array, D = this.D.value.array;
         const filled = this.fence ? (this.filled ??= new Uint8Array(N * N)) : null;
         filled?.fill(0);
+        // how high it reaches at each grid point (rice put on it lies on top)
+        const tops = this.tops ??= new Float32Array(N * N);
+        tops.fill(0);
         for (const p of this.pieces) {
             const o = p.onion, R = o.R, rIn = R * (1 - o.wall);
             const foot = this.footprint(p);
@@ -617,7 +670,7 @@ export class GreenOnions {
                 px = L.x; y = L.y; pz = L.z;
             } else {
                 let floor = -Infinity;
-                for (const [x, z] of foot) floor = Math.max(floor, this.floorAt(x, z));
+                for (const [x, z] of foot) floor = Math.max(floor, this.floorAt(x, z, p.order));
                 if (p.stand) y = floor + 0.001;
                 else {
                     // lying: lift it so the lowest bit of what's left of the circle touches
@@ -637,12 +690,16 @@ export class GreenOnions {
                 p.sauceVer = o.sauceVer ?? 0; p.sauceSlot = p.slot;
                 this.sauce.value.needsUpdate = true;
             }
-            if (filled && !p.held && !p.onTable) {
+            if (!p.held && !p.onTable) {
+                const top = y + (p.stand ? this.len(p) : R);
                 for (const [x, z, r] of foot) {
                     const g0x = Math.floor((x - r + HALF) / CELL), g1x = Math.ceil((x + r + HALF) / CELL);
                     const g0z = Math.floor((z - r + HALF) / CELL), g1z = Math.ceil((z + r + HALF) / CELL);
                     for (let gz = Math.max(0, g0z); gz <= Math.min(N - 1, g1z); gz++) for (let gx = Math.max(0, g0x); gx <= Math.min(N - 1, g1x); gx++) {
-                        if (Math.hypot(gx * CELL - HALF - x, gz * CELL - HALF - z) <= r) filled[gz * N + gx] = 1;
+                        if (Math.hypot(gx * CELL - HALF - x, gz * CELL - HALF - z) > r) continue;
+                        const k = gz * N + gx;
+                        if (filled) filled[k] = 1;
+                        if (top > tops[k]) tops[k] = top;
                     }
                 }
             }

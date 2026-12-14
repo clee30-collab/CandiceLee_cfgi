@@ -1,7 +1,7 @@
 import * as THREE from 'three/webgpu';
 import {
     Fn, If, instancedArray, instanceIndex, uniform, uniformArray, vec2, vec3, vec4, float, int,
-    hash, length, max, min, mix, clamp, exp, time, positionLocal, Loop, uint, select, dot,
+    hash, length, max, min, mix, clamp, exp, pow, floor, time, positionLocal, Loop, uint, select, dot,
 } from 'three/tsl';
 import { HEIGHT_SAMPLES, HEIGHT_RANGE } from './plates.js';
 
@@ -49,6 +49,15 @@ export class Peas {
             gravity: uniform(9),       // pulls peas downhill and down off the edge
             collide: uniform(1),
             stiffness: uniform(6),     // how hard peas push apart when they overlap
+            // OPT-IN (0 by default, so nothing changes unless a mode sets them):
+            // friction = a steady braking on peas lying on something (speed
+            // lost per second), so they stop instead of gliding like on glass;
+            // bounce = how much a landing pea springs back up (default as before)
+            friction: uniform(0),
+            bounce: uniform(0.25),
+            // shareContacts > 0: a pea touching several peas gets a share of
+            // their pushes, not the sum (see the pea-vs-pea step)
+            shareContacts: uniform(0),
             // utensil
             pointer: uniform(new THREE.Vector2(99, 99)),
             pointerVel: uniform(new THREE.Vector2()),
@@ -57,6 +66,10 @@ export class Peas {
             // sauce coating
             paintOn: uniform(0), paintPos: uniform(new THREE.Vector2()), paintR: uniform(0.07),
             paintColor: uniform(new THREE.Color()),
+            // paintPesto >= 0: also keep how much of the coat is pesto (0..1),
+            // packed into blue as blue + 2 x (pesto in 255ths), so a shader
+            // can draw pesto's bits. -1 (default) = off, coat as before
+            paintPesto: uniform(-1),
             // spawning
             spawnStart: uniform(0, 'uint'), spawnEnd: uniform(0, 'uint'),
             spawnPos: uniform(new THREE.Vector2()), seed: uniform(0),
@@ -165,6 +178,9 @@ export class Peas {
                     acc.addAssign(n.mul(u.jitter));
                     // damping: rolling resistance, so peas settle instead of skating
                     V.xz.assign(V.xz.mul(exp(u.damping.negate().mul(u.dt))));
+                    // friction (opt-in): brakes by a steady amount, and stops a slow pea dead
+                    const sp = length(V.xz), brake = u.friction.mul(u.dt);
+                    V.xz.assign(select(sp.greaterThan(brake), V.xz.mul(float(1).sub(brake.div(max(sp, 0.0001)))), vec2(0)));
                 });
 
                 // utensil: shove peas away and drag them along with the motion.
@@ -182,13 +198,22 @@ export class Peas {
                 If(u.paintOn.greaterThan(0.5).and(length(P.xz.sub(u.paintPos)).lessThan(u.paintR)), () => {
                     // first coat takes the sauce colour fully, later coats blend
                     const amount = select(coat.w.lessThan(0.01), float(1), float(0.35));
-                    const rgb = mix(coat.xyz, vec3(u.paintColor), amount);
-                    coat.assign(vec4(rgb, min(coat.w.add(0.25), 1)));
+                    If(u.paintPesto.lessThan(0), () => {
+                        const rgb = mix(coat.xyz, vec3(u.paintColor), amount);
+                        coat.assign(vec4(rgb, min(coat.w.add(0.25), 1)));
+                    }).Else(() => {
+                        // (pesto rides in blue: unpack, blend, pack again)
+                        const kP = floor(coat.z.mul(0.5));
+                        const was = clamp(vec3(coat.x, coat.y, coat.z.sub(kP.mul(2))), 0, 1);
+                        const rgb = mix(was, clamp(vec3(u.paintColor), 0, 1), amount);
+                        const pesto = mix(clamp(kP.div(255), 0, 1), u.paintPesto, amount);
+                        coat.assign(vec4(rgb.x, rgb.y, rgb.z.add(floor(pesto.mul(255).add(0.5)).mul(2)), min(coat.w.add(0.25), 1)));
+                    });
                 });
 
                 // pea vs pea: check every other pea (brute force), only ones
                 // at about the same height, so falling peas can pass over.
-                If(u.collide.greaterThan(0.5), () => {
+                If(u.collide.greaterThan(0.5).and(u.shareContacts.lessThanEqual(0)), () => {
                     const minD = u.radius.mul(2);
                     Loop({ start: uint(0), end: uint(count), type: 'uint' }, ({ i }) => {
                         const o = this.pos.element(i);
@@ -203,6 +228,33 @@ export class Peas {
                             });
                         });
                     });
+                });
+                // OPT-IN (shareContacts > 0): the same pushes, but a pea
+                // touching n others gets their sum divided by n^shareContacts
+                // (0.5 = by the square root of n). In a tightly packed heap
+                // (against a wall) the full sum overshoots and the peas shake
+                // back and forth every frame; the full average (1) settles
+                // but lets peas sink into each other.
+                If(u.collide.greaterThan(0.5).and(u.shareContacts.greaterThan(0)), () => {
+                    const minD = u.radius.mul(2);
+                    const moveSum = vec2(0).toVar(), pushSum = vec2(0).toVar(), touching = float(0).toVar();
+                    Loop({ start: uint(0), end: uint(count), type: 'uint' }, ({ i }) => {
+                        const o = this.pos.element(i);
+                        If(o.w.greaterThan(0.5).and(i.notEqual(instanceIndex)), () => {
+                            const dd = P.xz.sub(o.xz);
+                            const dl = length(dd);
+                            If(dl.lessThan(minD).and(P.y.sub(o.y).abs().lessThan(minD)), () => {
+                                const nrm = dd.div(max(dl, 0.0001));
+                                const overlap = minD.sub(dl);
+                                moveSum.addAssign(nrm.mul(overlap.mul(0.5)));
+                                pushSum.addAssign(nrm.mul(overlap.mul(u.stiffness)));
+                                touching.addAssign(1);
+                            });
+                        });
+                    });
+                    const share = pow(max(touching, 1), u.shareContacts.negate());
+                    P.xz.addAssign(moveSum.mul(share));
+                    V.xz.addAssign(pushSum.mul(share));
                 });
 
                 // integrate sideways
@@ -248,7 +300,7 @@ export class Peas {
                         const climb = max(nextGround.sub(ground), 0).div(max(u.dt, 0.0001));
                         P.y.assign(nextGround);
                         If(V.y.lessThan(-1.2), () => {
-                            V.y.assign(V.y.mul(-0.25)); // small bounce on landing
+                            V.y.assign(V.y.mul(u.bounce.negate())); // small bounce on landing
                         }).Else(() => {
                             V.y.assign(min(max(V.y, 0).add(climb.mul(0.6)), 4));
                             onGround.assign(1);

@@ -9,9 +9,8 @@
 //
 // So instead the jello is left out of the peas' ground altogether, and
 // each jello gets an invisible soft cushion around it (about a pea wide).
-// A pea inside the cushion is eased out sideways (a bit each frame, so
-// it slides out rather than teleports) and loses its speed toward the
-// jello. Nothing bounces, so nothing jitters, and a pea can never get on
+// A pea touching the cushion is put back on its edge and loses its speed
+// toward the food (one deep inside is eased out over a few frames). Nothing bounces, so nothing jitters, and a pea can never get on
 // top of a jello.
 //
 // How: whenever the jello changes, the CPU works out, for every spot on
@@ -24,15 +23,14 @@
 // ------------------------------------------------------------------
 import {
     Fn, If, instancedArray, instanceIndex, uniform, vec2, vec4, float, int,
-    clamp, floor, min, max, length, dot, normalize, mix,
+    clamp, floor, min, max, length, dot, normalize, mix, smoothstep,
 } from 'three/tsl';
 import { MAP_N, MAP_HALF } from '../peas.js';
 
 export const PEA_FENCE = {
     on: true,
     gap: 0.012,    // space between a pea and the jello (on top of the pea's own size)
-    ease: 0.35,    // how much of the way out a pea moves each frame (1 = at once)
-    stick: 0.5,    // how much speed a pea keeps while it touches the cushion
+    ease: 0.35,    // a pea deep inside (food put down on it): this much of the way out each frame
 };
 
 const N = MAP_N, HALF = MAP_HALF;
@@ -48,7 +46,6 @@ export class PeaFence {
         const u = this.u = {
             reach: uniform(0.05),   // pea size + gap: the cushion's width
             ease: uniform(PEA_FENCE.ease),
-            stick: uniform(PEA_FENCE.stick),
         };
         const C = peas.u.plateCenter;
 
@@ -77,14 +74,25 @@ export class PeaFence {
                         sample(rel.add(vec2(0, e))).sub(sample(rel.sub(vec2(0, e)))),
                     );
                     const n = normalize(grad.add(vec2(1e-6, 0)));
-                    // ease out (never more than a pea's width a frame)
-                    const out = min(u.reach.sub(d).mul(u.ease), u.reach);
+                    // how sure "out" is: about 1 beside one food, near 0 in a
+                    // narrow gap between two foods, where both sides push in
+                    // (pushing there sent the pea from one side to the other
+                    // and back every frame: it shook). There the pea is left
+                    // where it is.
+                    const sure = smoothstep(0.25, 0.7, length(grad).div(e.mul(2)));
+                    // out: a pea just touching (squeezed in a little by its
+                    // neighbours every frame) goes all the way out at once and
+                    // sits on the cushion's edge; one deep inside (food set
+                    // down on it) is eased out, never more than a pea's width
+                    // a frame. Its speed toward the food goes; its speed along
+                    // the food is left alone (slowing it only while touching
+                    // made it stutter)
+                    const pen = u.reach.sub(d);
+                    const out = min(max(pen.mul(u.ease), min(pen, u.reach.mul(0.3))), u.reach).mul(sure);
                     const xz = vec2(p.x, p.z).add(n.mul(out));
                     p.assign(vec4(xz.x, p.y, xz.y, p.w));
-                    // no speed into the jello, and a little sticky
                     const V = vec2(v.x, v.z);
-                    const inward = min(dot(V, n), 0);
-                    const V2 = V.sub(n.mul(inward)).mul(u.stick);
+                    const V2 = V.sub(n.mul(min(dot(V, n), 0).mul(sure)));
                     v.assign(vec4(V2.x, v.y, V2.y, v.w));
                 });
             });
@@ -152,7 +160,6 @@ export class PeaFence {
         // a pea's biggest drawn size is 1.15x its radius
         this.u.reach.value = this.peas.u.radius.value * 1.15 + PEA_FENCE.gap;
         this.u.ease.value = PEA_FENCE.ease;
-        this.u.stick.value = PEA_FENCE.stick;
         renderer.compute(this.pass);
     }
 }

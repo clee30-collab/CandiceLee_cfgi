@@ -23,8 +23,10 @@ import * as THREE from 'three/webgpu';
 import {
     Fn, If, Loop, instancedArray, instanceIndex, uniform, uniformArray, vec2, vec3, vec4, float, int,
     hash, length, max, min, mix, clamp, select, dot, cross, normalize, cos, sin, abs,
-    attribute, varying, cameraViewMatrix,
+    attribute, varying, cameraViewMatrix, materialRoughness, floor, atan, smoothstep, acos,
 } from 'three/tsl';
+import { photoColor, photoBump, place } from './foodtex.js';
+import { pestoLook } from './foodsauce.js';
 
 export const NOODLES = {
     length: 1.8,
@@ -32,8 +34,8 @@ export const NOODLES = {
     bendLimit: 30,
     stiffness: 0.06,
     gravity: 20,
-    friction: 0.424,
-    airDrag: 0,
+    friction: 0.7,       // how much a noodle's sliding slows each step it touches something (was 0.424)
+    airDrag: 0.02,       // a little drag in the air too, so nothing flies about
     iterations: 6,
     substeps: 2,
     collide: true,
@@ -42,12 +44,13 @@ export const NOODLES = {
     color: "#ecd08a",
     roughness: 1,
     shade: 0.5,          // how much darker a noodle gets under other noodles (0 = off)
-    tint: 0.7,           // how strongly sauce colours a noodle (0 = not at all, 1 = fully)
+    tint: 1,             // how strongly sauce colours a noodle (0 = not at all, 1 = its full colour)
+    sauceRough: 0.8,     // roughness where sauce coats a noodle (was 0.25: too shiny; 1 = no shine)
     fill: 0.12,          // soft light that lifts the darkest parts (less harsh contrast)
     selfShadow: false,   // noodles cast sharp shadows onto each other (high contrast)
     wave: 1,             // how wavy a dropped noodle is (0 = straight)
     minPiece: 3,         // the smallest piece a knife or spoon can cut off (points; 3 = about 2 links long)
-    still: 0.12,         // a resting noodle slower than this just stops (no jiggling); 0 = off
+    still: 0.3,          // a resting noodle slower than this just stops (no jiggling); 0 = off
     maxPop: 0.002,       // the most speed a push from below can give (per step). When rice or
                          // jello appears under a noodle, it's lifted onto it, not launched
 };
@@ -91,12 +94,17 @@ export class Noodles {
             collide: uniform(1),
             clearance: uniform(0.004), // extra gap kept between a noodle and the plate
             calm: uniform(0), // 0 = moving freely, 1 = settling to a stop (set by the rest system)
+            frozen: uniform(0), // 1 = hold still, only take on sauce (painting can't move a noodle)
+            wake: uniform(0),   // 1 = nothing sleeps this step (just picked up / put down)
             spawnStart: uniform(0, 'int'), spawnEnd: uniform(0, 'int'),
             spawnPos: uniform(new THREE.Vector3()), seed: uniform(0),
+            rimR: uniform(0), // a bowl's inside rim radius: noodles can't cross it (0 = no rim)
             color: uniform(new THREE.Color(P0.color)),
+            paintPesto: uniform(0), // 1 = the sauce being painted is pesto (set by js/project/project.js)
             shade: uniform(P0.shade),
             fill: uniform(P0.fill),
             tint: uniform(P0.tint),
+            sauceRough: uniform(P0.sauceRough),
             wave: uniform(P0.wave),
             still: uniform(P0.still),
             minPiece: uniform(P0.minPiece, 'int'),
@@ -112,6 +120,10 @@ export class Noodles {
         const linked = (k) => this.link.element(k).greaterThan(0.5);
         const held = (k) => this.hold.element(k).w.greaterThan(0.5);
         const keepOut = (P) => guard.keepOut(P, u.radius.add(u.clearance));
+        // sleeping (see the point pass): after this many still steps, and
+        // nudges up to this size are ignored
+        const SLEEP_W = float(2 + 40);       // ~1/6 s at 240 steps a second
+        const sleepTiny = u.radius.mul(0.6);
         // the part of a push beyond maxPop (moved without giving it speed)
         const carry = (push) => {
             const l = length(push);
@@ -154,8 +166,19 @@ export class Noodles {
                     const h = heading(k);
                     mid.addAssign(vec2(cos(h), sin(h)).mul(u.seg));
                 });
-                const xz = u.spawnPos.xz.add(walk.sub(mid).mul(0.8)); // (0.8: lands a little bunched up)
-                const y = u.spawnPos.y.add(0.12).add(sin(fi.mul(0.4).add(p1)).mul(0.03));
+                const xz = u.spawnPos.xz.add(walk.sub(mid)).toVar(); // (full length: a squashed strand would stretch out again and squirm)
+                const y = u.spawnPos.y.add(0.12).add(sin(fi.mul(0.4).add(p1)).mul(0.03)).toVar();
+                // a bowl: any of the strand past the rim's wall starts just
+                // inside it, at rest (so the wall never flings it in)
+                If(u.rimR.greaterThan(0), () => {
+                    const L = guard.toLocal.mul(vec4(xz.x, y, xz.y, 1)).xyz.toVar();
+                    const rl = length(L.xz), wall = u.rimR.sub(u.radius).sub(0.01);
+                    If(rl.greaterThan(wall), () => {
+                        L.xz.assign(L.xz.mul(wall.div(rl)));
+                        const W = guard.toWorld.mul(vec4(L, 1)).xyz;
+                        xz.assign(W.xz); y.assign(W.y);
+                    });
+                });
                 p.assign(vec4(xz.x, y, xz.y, 1));
                 q.assign(vec4(xz.x, y, xz.y, 0));
                 c.assign(vec4(0));
@@ -165,7 +188,10 @@ export class Noodles {
 
             // held by the fork or spoon: pinned to the cursor, nothing else
             If(p.w.greaterThan(0.5).and(held(idx)), () => {
-                const H = u.holdAt.add(this.hold.element(idx).xyz);
+                // (kept out of the plate and food like the rest of the noodle:
+                // a held point stuck inside a jello while its neighbours are
+                // pushed out on top would tug back and forth and jitter)
+                const H = keepOut(u.holdAt.add(this.hold.element(idx).xyz)).xyz;
                 p.assign(vec4(H, 1));
                 q.assign(vec4(H, 0));
             }).ElseIf(p.w.greaterThan(0.5), () => {
@@ -181,70 +207,127 @@ export class Noodles {
 
                 // sauce painted over a noodle coats it
                 If(pu.paintOn.greaterThan(0.5).and(length(P.xz.sub(pu.paintPos)).lessThan(pu.paintR)), () => {
-                    const amount = select(c.w.lessThan(0.01), float(1), float(0.35));
-                    const was = clamp(c, vec4(0), vec4(1)); // (never let a bad value build up)
-                    c.assign(vec4(mix(was.xyz, clamp(vec3(pu.paintColor), 0, 1), amount), min(was.w.add(0.25), 1)));
+                    // (how much is pesto rides in blue: blue + 2 x pesto in
+                    // 255ths, as on the other food, js/project/foodsauce.js)
+                    const kP = floor(c.z.mul(0.5));
+                    const was = clamp(vec4(c.x, c.y, c.z.sub(kP.mul(2)), c.w), vec4(0), vec4(1)); // (never let a bad value build up)
+                    const amount = select(was.w.lessThan(0.01), float(1), float(0.35));
+                    const rgb = mix(was.xyz, clamp(vec3(pu.paintColor), 0, 1), amount);
+                    const pesto = mix(clamp(kP.div(255), 0, 1), u.paintPesto, amount);
+                    c.assign(vec4(rgb.x, rgb.y, rgb.z.add(floor(pesto.mul(255).add(0.5)).mul(2)), min(was.w.add(0.25), 1)));
                 });
 
-                // other noodles: push apart (skipping this noodle's close
-                // neighbours), and, in the same loop, measure how much noodle
-                // lies on top of this point (the shading uses it: a noodle
-                // underneath another loses its light and its shine)
-                const covered = float(0).toVar();
-                If(u.collide.greaterThan(0.5), () => {
-                    const minD = r.mul(2);
-                    const near = r.mul(3.5);
-                    // only noodles whose box is near this point (a pile is
-                    // checked properly, the far side of the plate is skipped)
-                    Loop({ start: int(0), end: int(MAX), type: 'int', name: 'other' }, ({ other: m }) => {
-                        const lo = this.box.element(m.mul(2)).xyz.sub(near);
-                        const hi = this.box.element(m.mul(2).add(1)).xyz.add(near);
-                        const inside = P.x.greaterThan(lo.x).and(P.x.lessThan(hi.x))
-                            .and(P.y.greaterThan(lo.y)).and(P.y.lessThan(hi.y))
-                            .and(P.z.greaterThan(lo.z)).and(P.z.lessThan(hi.z));
-                        If(inside, () => {
-                            Loop({ start: m.mul(PTS), end: m.mul(PTS).add(PTS), type: 'int', name: 'pt' }, ({ pt: j }) => {
-                                const o = this.pos.element(j);
-                                // (its own neighbours along the chain don't count; after a cut
-                                // they're separate pieces, but still close by)
-                                const sameNear = j.div(PTS).equal(n).and(abs(j.mod(PTS).sub(i)).lessThan(3));
-                                If(o.w.greaterThan(0.5).and(sameNear.not()), () => {
-                                    const dd = P.sub(o.xyz);
-                                    const dl = length(dd);
-                                    If(dl.lessThan(minD).and(dl.greaterThan(0.00001)), () => {
-                                        P.addAssign(dd.div(dl).mul(minD.sub(dl).mul(0.5)));
-                                    });
-                                    If(dl.lessThan(near).and(j.div(PTS).notEqual(n)), () => {
-                                        const above = clamp(o.y.sub(P.y).div(r.mul(1.5)), 0, 1);
-                                        covered.addAssign(float(1).sub(dl.div(near)).mul(above));
+                // frozen (only sauce is being painted): nothing moves
+                If(u.frozen.lessThan(0.5), () => {
+                    // other noodles: push apart (skipping this noodle's close
+                    // neighbours), and, in the same loop, measure how much noodle
+                    // lies on top of this point (the shading uses it: a noodle
+                    // underneath another loses its light and its shine)
+                    const covered = float(0).toVar();
+                    const before = P.toVar(); // (to see how far other noodles pushed it)
+                    If(u.collide.greaterThan(0.5), () => {
+                        const minD = r.mul(2);
+                        const near = r.mul(3.5);
+                        // only noodles whose box is near this point (a pile is
+                        // checked properly, the far side of the plate is skipped)
+                        Loop({ start: int(0), end: int(MAX), type: 'int', name: 'other' }, ({ other: m }) => {
+                            const lo = this.box.element(m.mul(2)).xyz.sub(near);
+                            const hi = this.box.element(m.mul(2).add(1)).xyz.add(near);
+                            const inside = P.x.greaterThan(lo.x).and(P.x.lessThan(hi.x))
+                                .and(P.y.greaterThan(lo.y)).and(P.y.lessThan(hi.y))
+                                .and(P.z.greaterThan(lo.z)).and(P.z.lessThan(hi.z));
+                            If(inside, () => {
+                                Loop({ start: m.mul(PTS), end: m.mul(PTS).add(PTS), type: 'int', name: 'pt' }, ({ pt: j }) => {
+                                    const o = this.pos.element(j);
+                                    // (its own neighbours along the chain don't count; after a cut
+                                    // they're separate pieces, but still close by)
+                                    const sameNear = j.div(PTS).equal(n).and(abs(j.mod(PTS).sub(i)).lessThan(3));
+                                    If(o.w.greaterThan(0.5).and(sameNear.not()), () => {
+                                        const dd = P.sub(o.xyz);
+                                        const dl = length(dd);
+                                        If(dl.lessThan(minD).and(dl.greaterThan(0.00001)), () => {
+                                            P.addAssign(dd.div(dl).mul(minD.sub(dl).mul(0.5)));
+                                        });
+                                        If(dl.lessThan(near).and(j.div(PTS).notEqual(n)), () => {
+                                            const above = clamp(o.y.sub(P.y).div(r.mul(1.5)), 0, 1);
+                                            covered.addAssign(float(1).sub(dl.div(near)).mul(above));
+                                        });
                                     });
                                 });
                             });
                         });
                     });
+
+                    const cv = this.cover.element(idx);
+                    cv.assign(mix(cv, min(covered, 3), 0.3)); // smoothed, so shading doesn't flicker
+
+                    // lying on another noodle counts as resting on something too
+                    // (it was pushed up by one), so it grips instead of sliding off
+                    const bumped = P.y.sub(before.y).greaterThan(0.00001);
+                    const resting = touching.or(bumped);
+                    // asleep: resting and still for a moment (prev w counts the
+                    // steps, see below). It holds still: no gravity, and nudges
+                    // smaller than `sleepTiny` from the noodles around it are
+                    // ignored. A real shove (bigger) wakes it. This is what keeps
+                    // a pile, or a noodle against a jello, from twitching forever
+                    const awake = this.box.element(n.mul(2)).w.greaterThan(0.5).or(u.wake.greaterThan(0.5)); // (held: never asleep)
+                    const asleep = q.w.greaterThan(SLEEP_W).and(awake.not()).and(length(P.sub(before)).lessThan(sleepTiny));
+                    If(asleep, () => { P.assign(before); V.assign(vec3(0)); });
+                    // friction: resting on something slows its sliding (sideways
+                    // only: gravity and the plate pushing back up don't count)
+                    If(resting, () => { V.xz.assign(V.xz.mul(float(1).sub(u.friction))); });
+                    // stillness (static friction): a resting point sliding slower
+                    // than this stops dead, so noodles don't glide or shiver
+                    const stuck = asleep.or(resting.and(length(V.xz).lessThan(u.still.mul(u.dt))));
+                    If(stuck, () => { V.xz.assign(vec2(0)); });
+                    // a stuck point ignores tiny sideways nudges: each step gravity
+                    // pulls it down and the plate (or the noodle under it) pushes
+                    // it back out along its slope, which on its own would creep it
+                    // downhill and jitter it on bumpy spots. Real shoves (another
+                    // noodle landing on it, a utensil) are bigger and still move it
+                    const tiny = u.gravity.mul(dt2).mul(3);
+                    If(stuck.and(length(P.xz.sub(before.xz)).lessThan(tiny)), () => { P.xz.assign(before.xz); });
+                    const NP = P.add(V).toVar();
+                    // stay on the table
+                    const rn = length(NP.xz);
+                    If(rn.greaterThan(TABLE_EDGE), () => { NP.xz.assign(NP.xz.div(rn).mul(TABLE_EDGE)); });
+                    // a bowl: an invisible wall straight up from its inside rim.
+                    // No noodle crosses it (one put down on the edge is held
+                    // in, and none slides or gets pushed out over the rim)
+                    // (the wall stops it dead: being put back inside gives it no
+                    // speed, so nothing gets flung back across the bowl)
+                    const wallShift = vec3(0).toVar();
+                    If(u.rimR.greaterThan(0), () => {
+                        const L = guard.toLocal.mul(vec4(NP, 1)).xyz.toVar();
+                        const rl = length(L.xz);
+                        const wall = u.rimR.sub(u.radius);
+                        If(rl.greaterThan(wall), () => {
+                            L.xz.assign(L.xz.mul(wall.div(rl)));
+                            const W = guard.toWorld.mul(vec4(L, 1)).xyz;
+                            wallShift.assign(W.sub(NP));
+                            NP.assign(W);
+                        });
+                    });
+                    // never inside the plate or the table
+                    const safe = keepOut(NP).toVar();
+                    // (stuck: a small push out of the plate lifts it straight up instead)
+                    const out = safe.xyz.sub(NP);
+                    If(stuck.and(length(out).lessThan(tiny)).and(out.y.greaterThan(0)), () => {
+                        safe.assign(vec4(NP.x, NP.y.add(length(out).div(max(out.y.div(max(length(out), 1e-6)), 0.3))), NP.z, safe.w));
+                    });
+
+                    // the push out becomes speed (that's how it bounces off the
+                    // plate), but only up to maxPop: if the ground suddenly rose
+                    // under it (rice or jello put on top of it), the rest of the
+                    // push just lifts it, so it rides up instead of flying off
+                    // (stuck: it ends the step with no speed at all, so the push
+                    // back out of the plate never builds up into a bounce or a float)
+                    // (w: 0 = in the air, 1 = touching, 2+ = stuck, counting the
+                    // steps it has been, up to 200)
+                    q.assign(select(stuck, vec4(safe.xyz, min(max(q.w, 1).add(1), 200)),
+                        vec4(P.add(wallShift).add(V.mul(min(length(wallShift).mul(1e4), 1))).add(carry(safe.xyz.sub(NP))), max(safe.w, select(bumped, float(1), float(0))))));
+                    p.assign(vec4(safe.xyz, p.w));
                 });
-
-                const cv = this.cover.element(idx);
-                cv.assign(mix(cv, min(covered, 3), 0.3)); // smoothed, so shading doesn't flicker
-
-                // friction: resting on something slows its sliding
-                If(touching, () => { V.assign(V.mul(float(1).sub(u.friction))); });
-                // stillness: a resting point that's barely moving stops dead,
-                // so a pile doesn't shiver from tiny pushes back and forth
-                If(touching.and(length(V).lessThan(u.still.mul(u.dt))), () => { V.assign(vec3(0)); });
-                const NP = P.add(V).toVar();
-                // stay on the table
-                const rn = length(NP.xz);
-                If(rn.greaterThan(TABLE_EDGE), () => { NP.xz.assign(NP.xz.div(rn).mul(TABLE_EDGE)); });
-                // never inside the plate or the table
-                const safe = keepOut(NP);
-
-                // the push out becomes speed (that's how it bounces off the
-                // plate), but only up to maxPop: if the ground suddenly rose
-                // under it (rice or jello put on top of it), the rest of the
-                // push just lifts it, so it rides up instead of flying off
-                q.assign(vec4(P.add(carry(safe.xyz.sub(NP))), safe.w));
-                p.assign(vec4(safe.xyz, p.w));
             });
         });
         this.pointPass = pointPass().compute(N);
@@ -295,7 +378,10 @@ export class Noodles {
                                 const d = B.xyz.sub(A.xyz);
                                 const L = max(length(d), 0.00001);
                                 const straight = u.seg.mul(2);
-                                const want = max(L.add(straight.sub(L).mul(u.stiffness)), u.minBend);
+                                // (only in the air: lying on something, a noodle keeps the
+                                // shape it landed in instead of slowly squirming straight)
+                                const air = select(this.prev.element(a).w.greaterThan(0.5).or(this.prev.element(a.add(2)).w.greaterThan(0.5)), float(0), float(1));
+                                const want = max(L.add(straight.sub(L).mul(u.stiffness).mul(air)), u.minBend);
                                 const corr = d.mul(want.sub(L).div(L)).div(wa.add(wb));
                                 A.assign(vec4(A.xyz.sub(corr.mul(wa)), 1));
                                 B.assign(vec4(B.xyz.add(corr.mul(wb)), 1));
@@ -303,12 +389,16 @@ export class Noodles {
                         });
                     });
                     // this noodle's bounding box (for the collision culling above)
+                    // (and w = 1 if any of it is held: a held noodle never sleeps,
+                    // so the rest of it follows the utensil instead of stretching)
                     const lo = vec3(1e5).toVar(), hi = vec3(-1e5).toVar();
+                    const anyHeld = float(0).toVar();
                     Loop({ start: int(0), end: int(PTS), type: 'int' }, ({ i }) => {
                         const A = this.pos.element(base.add(i)).xyz;
                         lo.assign(min(lo, A)); hi.assign(max(hi, A));
+                        If(held(base.add(i)), () => { anyHeld.assign(1); });
                     });
-                    this.box.element(int(instanceIndex).mul(2)).assign(vec4(lo, 0));
+                    this.box.element(int(instanceIndex).mul(2)).assign(vec4(lo, anyHeld));
                     this.box.element(int(instanceIndex).mul(2).add(1)).assign(vec4(hi, 0));
                 });
             });
@@ -324,6 +414,17 @@ export class Noodles {
             const i = idx.mod(PTS);
             const A = this.pos.element(idx);
             If(A.w.greaterThan(0.5).and(held(idx).not()), () => {
+                // a stuck point (resting, not sliding: w = 2) that the length
+                // and bend step only tugged a tiny bit stays put, so
+                // a resting noodle doesn't keep creeping or twitching. Its
+                // spot from before that step is in prev (it has no speed)
+                const pv = this.prev.element(idx);
+                const tiny = u.gravity.mul(u.dt.mul(u.dt)).mul(3);
+                const heldNoodle = this.box.element(idx.div(PTS).mul(2)).w.greaterThan(0.5);
+                const limit = select(pv.w.greaterThan(SLEEP_W).and(heldNoodle.not()).and(u.wake.lessThan(0.5)), sleepTiny, tiny); // (asleep: bigger tugs ignored too)
+                If(pv.w.greaterThan(1.5).and(length(A.xyz.sub(pv.xyz)).lessThan(limit)), () => {
+                    A.assign(vec4(pv.xyz, A.w));
+                });
                 const push = keepOut(A.xyz).xyz.sub(A.xyz).toVar();
                 If(i.greaterThan(0).and(linked(idx.sub(1))), () => {
                     const M = A.xyz.add(this.pos.element(idx.sub(1)).xyz).mul(0.5);
@@ -335,10 +436,13 @@ export class Noodles {
                     const pm = keepOut(M).xyz.sub(M);
                     If(length(pm).greaterThan(length(push)), () => { push.assign(pm); });
                 });
+                // (a stuck point: a small push lifts it straight up, no creeping sideways)
+                If(pv.w.greaterThan(1.5).and(length(push).lessThan(tiny)).and(push.y.greaterThan(0)), () => {
+                    push.assign(vec3(0, length(push).div(max(push.y.div(max(length(push), 1e-6)), 0.3)), 0));
+                });
                 A.assign(vec4(A.xyz.add(push), 1));
                 // (the same: a big push lifts it, it doesn't launch it)
-                const pv = this.prev.element(idx);
-                pv.assign(vec4(pv.xyz.add(carry(push)), pv.w));
+                pv.assign(vec4(pv.xyz.add(select(pv.w.greaterThan(1.5), push, carry(push))), pv.w));
             });
         });
         this.outPass = outPass().compute(N);
@@ -437,6 +541,17 @@ export class Noodles {
             });
         })().compute(N);
 
+        // ---- the trash (js/project/utensils.js): what the fork/spoon holds
+        // is thrown away. A dead point takes its whole noodle with it (the
+        // next chain pass clears the rest, as for the napkin) ----
+        this.trashPass = Fn(() => {
+            const idx = int(instanceIndex);
+            If(this.hold.element(idx).w.greaterThan(0.5), () => {
+                this.pos.element(idx).assign(vec4(0));
+                this.hold.element(idx).assign(vec4(0));
+            });
+        })().compute(N);
+
         // ---- drawing: one tube, drawn MAX times, bent onto the points ----
         // the tube's vertices store (x, y) = around the circle, z = where
         // along the noodle (in points; 0.25 steps = SUB rings per segment).
@@ -517,8 +632,15 @@ export class Noodles {
         // brighter than white or darker than black)
         const wA = clamp(cA.w, 0, 1), wB = clamp(cB.w, 0, 1);
         const coatW = mix(wA, wB, f);
-        const coatRGB = clamp(mix(clamp(cA.xyz, 0, 1).mul(wA), clamp(cB.xyz, 0, 1).mul(wB), f).div(max(coatW, 0.001)), 0, 1);
+        // (unpack the pesto from blue)
+        const kA = floor(cA.z.mul(0.5)), kB = floor(cB.z.mul(0.5));
+        const rgbA = clamp(vec3(cA.x, cA.y, cA.z.sub(kA.mul(2))), 0, 1), rgbB = clamp(vec3(cB.x, cB.y, cB.z.sub(kB.mul(2))), 0, 1);
+        const coatRGB = clamp(mix(rgbA.mul(wA), rgbB.mul(wB), f).div(max(coatW, 0.001)), 0, 1);
+        const coatP = clamp(mix(kA.div(255).mul(wA), kB.div(255).mul(wB), f).div(max(coatW, 0.001)), 0, 1);
         const coat = varying(vec4(coatRGB, coatW), 'vNoodleCoat');
+        const coatPesto = varying(coatP, 'vNoodlePesto');
+        // where on the noodle (pesto bits: about 0.01 cells; 19 around the tube)
+        const pestoAt = varying(vec2(t.mul(P0.length / (PTS - 1) / 0.01), atan(raw.y, raw.x).div(Math.PI * 2).add(0.5).mul(19)), 'vNoodleAt');
         const shade = varying(hash(float(instanceIndex).add(4.2)), 'vNoodleShade');
         const covered = varying(mix(this.cover.element(base.add(k1)), this.cover.element(base.add(k1).add(1)), f), 'vNoodleCover');
 
@@ -526,11 +648,27 @@ export class Noodles {
         const drawn = select(cutHere, select(leftEnd, p1, p2), here);
         const ring = select(cutFace, float(0), float(1));
         mat.positionNode = drawn.add(around.mul(u.radius).mul(ring)).mul(alive);
-        mat.normalNode = normalize(cameraViewMatrix.mul(vec4(nWorld, 0)).xyz);
-        const base0 = mix(vec3(u.color), vec3(u.color).mul(0.88), shade); // each noodle slightly different
-        // sauce just TINTS the noodle: same noodle, same lighting, its colour
-        // shifted toward the sauce's (no shine, no bumps, no extra layer)
-        mat.colorNode = clamp(mix(base0, coat.xyz, coat.w.mul(u.tint)), 0, 1);
+        // the noodle photo (js/project/foodtex.js): along the noodle and
+        // around it (around: by the angle from one side, so the picture
+        // meets itself mirrored, with no seam line down the noodle)
+        // (along: the whole noodle = the picture's width; around: half way
+        // round and back, at the same scale, a thin strip of the picture)
+        const nArc = Math.PI * P0.thickness / P0.length;
+        const nUV = place('noodles', varying(vec2(t.div(PTS - 1), acos(clamp(raw.x, -1, 1)).div(Math.PI).mul(nArc)), 'vNoodleUV'),
+            vec2(1, nArc), vec2(shade, hash(shade.add(2.9))));
+        mat.normalNode = photoBump('noodles', nUV, normalize(cameraViewMatrix.mul(vec4(nWorld, 0)).xyz), 0.0015);
+        const base0 = photoColor('noodles', nUV, vec3(u.color)).mul(mix(float(1), float(0.9), shade)); // each noodle slightly different
+        // sauce colours the noodle and makes it wet and glossy where it
+        // coats it (no bumps, no extra layer)
+        // (one pass of sauce already gives its full colour: a coat that
+        // only partly covers left the noodle showing through, so every
+        // sauce looked dimmer on noodles than on the plate)
+        const coatK = smoothstep(0.02, 0.3, coat.w).mul(u.tint);
+        const sauceCol = mix(coat.xyz, pestoLook(base0, pestoAt), coatPesto);
+        mat.colorNode = clamp(mix(base0, sauceCol, coatK), 0, 1);
+        // (sauce on a noodle is a thin matte coat, not a wet shine: a glossy
+        // coat on a pile of round noodles was all highlights)
+        mat.roughnessNode = mix(materialRoughness, u.sauceRough, clamp(coatK, 0, 1));
         // shading under other noodles: the environment light and its
         // reflections (the HDRI: most of the light here, and it casts no
         // shadows) fade where noodles lie on top, and the underside facing
@@ -580,6 +718,7 @@ export class Noodles {
         u.shade.value = p.shade;
         u.fill.value = p.fill;
         u.tint.value = p.tint;
+        u.sauceRough.value = p.sauceRough;
         if (this.mesh && this.mesh.receiveShadow !== p.selfShadow) {
             this.mesh.receiveShadow = p.selfShadow;
             this.material.needsUpdate = true;
@@ -608,6 +747,13 @@ export class Noodles {
         this.hold.value.array.set(arr);
         this.hold.value.needsUpdate = true;
         if (breakEdges) renderer.compute(this.edgePass);
+        this.wakeSteps = 4; // (nothing sleeps for a moment: the held noodle follows at once)
+    }
+    // throw away what the fork/spoon holds (see trashPass)
+    trashHeld(renderer) {
+        renderer.compute(this.trashPass);
+        this.hold.value.array.fill(0); // (the CPU copy too, so it isn't uploaded back)
+        this.wakeSteps = 4;
     }
     // the knife moved from a to b (x, z): cut what it crossed
     cut(renderer, a, b) {
@@ -635,7 +781,14 @@ export class Noodles {
     // frameDt: real seconds since the last frame. The noodles move in real
     // time whatever the frame rate (a slow frame takes bigger steps instead
     // of playing in slow motion)
-    step(renderer, substeps, frameDt = 1 / 60) {
+    // frozen: the noodles hold still and only take on sauce painted over them
+    step(renderer, substeps, frameDt = 1 / 60, frozen = false) {
+        if (frozen && this.active && !this.busy) {
+            this.u.frozen.value = 1;
+            renderer.compute(this.pointPass);
+            this.u.frozen.value = 0;
+            return;
+        }
         const dt = Math.min(frameDt, 1 / 30) / substeps;
         this.u.dtRatio.value = this.lastDt ? dt / this.lastDt : 1;
         this.u.dt.value = dt;
@@ -651,6 +804,8 @@ export class Noodles {
                 this.u.seed.value = Math.random() * 1000;
                 this.next++;
             }
+            this.u.wake.value = this.wakeSteps > 0 ? 1 : 0;
+            if (this.wakeSteps > 0) this.wakeSteps--;
             renderer.compute(this.pointPass);
             this.u.dtRatio.value = 1; // later substeps this frame are all the same length
             this.u.spawnStart.value = 0;

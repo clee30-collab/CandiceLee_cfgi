@@ -35,11 +35,13 @@
 // ------------------------------------------------------------------
 import * as THREE from 'three/webgpu';
 import {
-    vec3, vec4, float, int, mix, abs, dot, normalize, clamp, select, pow, max, cos, sin,
+    vec2, vec3, vec4, float, int, floor, min, mix, abs, dot, normalize, clamp, select, pow, max, cos, sin,
     uniform, varying, attribute, instancedArray, instanceIndex, modelViewMatrix, positionViewDirection,
+    materialRoughness, hash,
 } from 'three/tsl';
+import { foodTex, photoTint, photoBump, place } from './foodtex.js';
 import { MAP_N, MAP_HALF } from '../peas.js';
-import { dabAmount, paintCell, wipeCell } from './foodsauce.js';
+import { dabAmount, paintCell, wipeCell, sauceLook, smoothSauce } from './foodsauce.js';
 
 export const JELLO = {
     size: 0.25,                   // footprint radius (same for every jello)
@@ -103,7 +105,12 @@ const SPAN = 0.36;                   // half-width of a piece's grid
 const CJ = (2 * SPAN) / (G - 1);     // one piece cell
 const MAXP = 32;                     // pieces per colour
 const EMPTY = 0.0005;
-const SG = 32;                       // sauce on a piece: a coarser grid (every other cell)
+// the order food is put down in (shared by jello, anchovies, green onions):
+// food put down later lies on top of food put down earlier, never under
+let placed = 0;
+export const nextOrder = () => ++placed;
+const SK = 1;                         // sauce on a piece: one sauce cell every SK jello cells
+const SG = G / SK;                   // (was every other cell: 32 x 32 made a wavy, stepped edge)
 
 // ---------------- shapes ----------------
 // mould side profile (no ridges yet): up the side, round the top corner,
@@ -209,6 +216,19 @@ class Group {
         this.entry = entry;
         this.pieces = [];
         this.h = instancedArray(MAXP * G * G, 'float');  // every piece's heights, one after another
+        // each piece's edge (made on the CPU when its shape changes, see
+        // writeField): the grid points just outside the jello are moved IN,
+        // onto its smooth outline, so its side ends exactly at the edge.
+        // xy = how far that point moves, z = 1 jello, 0.5 on the edge, 0 none,
+        // w = which way is out there (angle), for a smooth side: +10 on the
+        // edge, +20 on the jello's last point before it, 0 elsewhere
+        // (Before: the side dropped to the plate over a whole grid cell and
+        // a separate smoothed outline cut through the middle of those
+        // sloping triangles; the two never quite matched, leaving thin
+        // jagged flaps at the corners)
+        this.edge = instancedArray(MAXP * G * G, 'vec4');
+        this.maskTmp = new Float32Array(G * G);
+        this.blur = new Float32Array(G * G);
         this.xf = instancedArray(MAXP, 'vec4');          // x, y (bottom), z, turn
         this.wob = instancedArray(MAXP, 'vec4');         // sway x, sway z, height, -
         this.sauce = instancedArray(MAXP * SG * SG, 'vec4'); // sauce on each piece (js/project/foodsauce.js)
@@ -218,6 +238,7 @@ class Group {
         const base = slot.mul(G * G);
         const gx = int(raw.x.div(2 * SPAN).add(0.5).mul(G - 1).round());
         const gz = int(raw.z.div(2 * SPAN).add(0.5).mul(G - 1).round());
+        const ed = this.edge.element(base.add(gz.mul(G)).add(gx));
         const hAt = (ix, iz) => this.h.element(base.add(clamp(iz, int(0), int(G - 1)).mul(G).add(clamp(ix, int(0), int(G - 1)))));
         // no jello here: sink the point just under the jello's base, so the
         // sides go straight down to the plate (it's cut out of the picture,
@@ -227,44 +248,67 @@ class Group {
         // (normals from the real heights, empty = 0, so the edges just curve over)
         const dX = hAt(gx.add(1), gz).sub(hAt(gx.sub(1), gz));
         const dZ = hAt(gx, gz.add(1)).sub(hAt(gx, gz.sub(1)));
-        const nL = normalize(vec3(dX.negate(), CJ * 2, dZ.negate()));
+        const nGrid = normalize(vec3(dX.negate(), CJ * 2, dZ.negate()));
+        // (round the side: the facets along the edge each lean a bit
+        // differently, which broke the shine into dashes. There the normal
+        // points straight out from the smooth outline instead: level at
+        // the bottom, half way up at the top of the side)
+        const kind = ed.w, isSide = kind.greaterThan(5), isTop = kind.greaterThan(15);
+        const ang = kind.sub(select(isTop, float(20), float(10)));
+        const nSide = normalize(vec3(cos(ang), select(isTop, float(0.9), float(0.12)), sin(ang)));
+        const nL = select(isSide, nSide, nGrid);
         const X = this.xf.element(slot), W = this.wob.element(slot);
         // jiggle: the top sways, the bottom stays put
         const k = clamp(max(y, 0).div(max(W.z, 0.01)), 0, 1);
         const sway = k.mul(k);
-        const lx = raw.x.add(W.x.mul(sway)), lz = raw.z.add(W.y.mul(sway));
+        const lx = raw.x.add(ed.x).add(W.x.mul(sway)), lz = raw.z.add(ed.y).add(W.y.mul(sway));
         const c = cos(X.w), s = sin(X.w);
         const position = vec3(lx.mul(c).add(lz.mul(s)).add(X.x), y.add(X.y), lx.mul(s).negate().add(lz.mul(c)).add(X.z));
         const nT = vec3(nL.x.mul(c).add(nL.z.mul(s)), nL.y, nL.x.mul(s).negate().add(nL.z.mul(c)));
         const nView = normalize(modelViewMatrix.mul(vec4(varying(nT, 'vJelloN'), 0)).xyz);
-        // only where there's jello (the cut-off line runs smoothly across each triangle)
-        const here = select(varying(hAt(gx, gz), 'vJelloH').greaterThan(0.004), float(1), float(0));
+        // only where there's jello: the edge points are ON the outline (0.5),
+        // so everything up to them is kept and nothing past them
+        const mPos = varying(vec2(raw.x.add(ed.x), raw.z.add(ed.y)).div(2 * SPAN).add(0.5).mul(G - 1), 'vJelloMP');
+        const here = select(varying(ed.z, 'vJelloIn').greaterThan(0.499), float(1), float(0));
         // sauce painted on it (rgb, how much)
-        const sv = varying(this.sauce.element(slot.mul(SG * SG).add(clamp(gz.div(2), int(0), int(SG - 1)).mul(SG)).add(clamp(gx.div(2), int(0), int(SG - 1)))), 'vJelloSauce');
+        // (blended per pixel between its cells, so its edge is a smooth line)
+        const sBase = varying(float(slot.mul(SG * SG)), 'vJelloSB');
+        const sPos = varying(vec2(raw.x.add(ed.x), raw.z.add(ed.y)).div(2 * SPAN).add(0.5).mul((G - 1) / SK), 'vJelloSP');
+        const sv = smoothSauce((ix, iz) => this.sauce.element(int(sBase.round()).add(iz.mul(SG)).add(ix)), sPos.x, sPos.y, SG, SG);
+        sv.at = sPos.mul(CJ * SK / 0.01); // (pesto bits: one cell per 0.01)
+        // the jello photo (js/project/foodtex.js) lies across the piece's top,
+        // turning with it; each piece shows a different part of it
+        const jOff = varying(vec2(hash(float(slot).add(1.7)), hash(float(slot).add(5.3))), 'vJelloTO');
+        const jUV = place('jello', mPos.div(G - 1), vec2(1), jOff); // (the piece's square, once, on its own part of the photo)
 
         const mat = new THREE.MeshSSSNodeMaterial();
         const col = entry.u ??= uniform(new THREE.Color(entry.color)); // (shared by the plate + table meshes)
+        const tint = photoTint('jello', jUV, vec3(col)); // (the photo's light and dark, in this jello's colour)
         mat.roughness = JELLO.roughness;
         mat.clearcoat = 1;            // the wet, glossy skin
         mat.clearcoatRoughness = 0.06;
         mat.positionNode = position;
-        mat.normalNode = nView;
+        mat.normalNode = photoBump('jello', jUV, nView, 0.004);
         const edge = float(1).sub(abs(dot(nView, positionViewDirection)));
         if (entry.clear) {
             // see-through: lighter in the middle, darker and more solid
             // at the edges (looking through more jelly)
             mat.transparent = true;
             mat.depthWrite = true;
-            mat.colorNode = mix(mix(vec3(col).mul(1.35), vec3(col).mul(0.5), pow(edge, 1.5)), sv.rgb, sv.a);
-            mat.opacityNode = max(mix(u.clearMin, float(0.97), pow(edge, 1.2)), sv.a.mul(0.95)).mul(here); // (sauce isn't see-through)
+            const sl = sauceLook(mix(tint.mul(1.35), tint.mul(0.5), pow(edge, 1.5)), materialRoughness, sv);
+            mat.colorNode = sl.color;
+            mat.roughnessNode = sl.roughness;
+            mat.opacityNode = max(mix(u.clearMin, float(0.97), pow(edge, 1.2)), sl.amount).mul(here); // (sauce isn't see-through)
+            mat.thicknessColorNode = vec3(col).mul(0.8).mul(float(1).sub(sl.amount)); // (no light glows through sauce)
             mat.alphaTest = 0.01;
-            mat.thicknessColorNode = vec3(col).mul(0.8);
         } else {
             // creamy: solid, light glows through from behind
-            mat.colorNode = mix(vec3(col), sv.rgb, sv.a);
+            const sl = sauceLook(tint, materialRoughness, sv);
+            mat.colorNode = sl.color;
+            mat.roughnessNode = sl.roughness;
             mat.opacityNode = here;
             mat.alphaTest = 0.5;
-            mat.thicknessColorNode = vec3(col).mul(u.glow);
+            mat.thicknessColorNode = vec3(col).mul(u.glow).mul(float(1).sub(sl.amount));
         }
         mat.thicknessDistortionNode = float(0.25);
         mat.thicknessAmbientNode = float(0.08);
@@ -328,6 +372,59 @@ class Group {
     writeField(piece) {
         this.h.value.array.set(piece.field, piece.slot * G * G);
         this.h.value.needsUpdate = true;
+        // its outline: 1/0 jello, softened (1 2 1 across and down) so the
+        // half-way line is a smooth curve, not a staircase along the grid
+        const f = piece.field, t = this.maskTmp, b = this.blur, e = this.edge.value.array, o = piece.slot * G * G * 4;
+        const at = (x, z) => (f[z * G + x] > EMPTY ? 1 : 0);
+        for (let z = 0; z < G; z++) for (let x = 0; x < G; x++)
+            t[z * G + x] = (at(Math.max(0, x - 1), z) + 2 * at(x, z) + at(Math.min(G - 1, x + 1), z)) / 4;
+        for (let z = 0; z < G; z++) for (let x = 0; x < G; x++)
+            b[z * G + x] = (t[Math.max(0, z - 1) * G + x] + 2 * t[z * G + x] + t[Math.min(G - 1, z + 1) * G + x]) / 4;
+        const B = (x, z) => { // (between grid points: blended)
+            x = Math.min(G - 1, Math.max(0, x)); z = Math.min(G - 1, Math.max(0, z));
+            const x0 = Math.min(G - 2, Math.floor(x)), z0 = Math.min(G - 2, Math.floor(z)), u = x - x0, v = z - z0;
+            const i = z0 * G + x0;
+            return (b[i] * (1 - u) + b[i + 1] * u) * (1 - v) + (b[i + G] * (1 - u) + b[i + G + 1] * u) * v;
+        };
+        // which way is out at a point (down the softened outline's slope)
+        const outAt = (x, z) => Math.atan2(-(B(x, z + 1) - B(x, z - 1)), -(B(x + 1, z) - B(x - 1, z)));
+        // each point: jello (stays), next to jello (moves in onto the
+        // outline, where the softened outline crosses a half), or neither
+        for (let z = 0; z < G; z++) for (let x = 0; x < G; x++) {
+            const i = z * G + x, k = o + i * 4;
+            e[k] = 0; e[k + 1] = 0; e[k + 3] = 0;
+            if (f[i] > EMPTY) {
+                e[k + 2] = 1;
+                // the jello's last point before the edge: the top of the side
+                let rim = false;
+                for (let dz = -1; dz <= 1 && !rim; dz++) for (let dx = -1; dx <= 1; dx++) {
+                    const xx = x + dx, zz = z + dz;
+                    if (xx >= 0 && zz >= 0 && xx < G && zz < G && !(f[zz * G + xx] > EMPTY)) { rim = true; break; }
+                }
+                if (rim) e[k + 3] = outAt(x, z) + 20;
+                continue;
+            }
+            let near = false, ax = 0, az = 0;
+            for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+                const xx = x + dx, zz = z + dz;
+                if (xx < 0 || zz < 0 || xx >= G || zz >= G || !(f[zz * G + xx] > EMPTY)) continue;
+                near = true; ax += dx; az += dz;
+            }
+            if (!near) { e[k + 2] = 0; continue; }
+            // which way the jello is (the softened outline's slope; or, if
+            // that's flat, the average way to the jello points around it)
+            let gx = (B(x + 1, z) - B(x - 1, z)) / 2, gz = (B(x, z + 1) - B(x, z - 1)) / 2;
+            let gl = Math.hypot(gx, gz);
+            if (gl < 1e-4) { gx = ax; gz = az; gl = Math.hypot(gx, gz) || 1; }
+            gx /= gl; gz /= gl;
+            // how far along it to the half-way line (at most most of a cell,
+            // so it never passes the jello points)
+            const b0 = b[i], b1 = B(x + gx, z + gz);
+            const s = b1 > b0 + 1e-4 ? Math.min(0.9, Math.max(0, (0.5 - b0) / (b1 - b0))) : 0.5;
+            e[k] = gx * s * CJ; e[k + 1] = gz * s * CJ; e[k + 2] = 0.5;
+            e[k + 3] = Math.atan2(-gz, -gx) + 10; // (out = away from the jello)
+        }
+        this.edge.value.needsUpdate = true;
         this.writeSauce(piece);
     }
     writeSauce(piece) {
@@ -388,6 +485,8 @@ export class Jellos {
         }
         for (const g of this.tableGroups) { g.pieces.length = 0; g.setCount(); }
         this.rice.others.fill(0);
+        this.rice.jelloBottom = this.bottomGrid?.fill(0) ?? null;
+        this.rice.sendBottom();
         this.rice.cover.fill(0);
         this.rice.top.fill(0);
         this.rice.upload();
@@ -425,6 +524,14 @@ export class Jellos {
             if (out && (n++ % 2 === 0)) edge.push(ix * CJ - SPAN, iz * CJ - SPAN);
         }
         p.edge = edge;
+        // footprint samples: the outline plus a coarse grid inside (what it
+        // rests on, when it's put down on top of another piece)
+        const foot = [];
+        for (let i = 0; i < edge.length; i += 4) foot.push(edge[i], edge[i + 1]);
+        for (let iz = 2; iz < G; iz += 5) for (let ix = 2; ix < G; ix += 5) {
+            if (f[iz * G + ix] > EMPTY) foot.push(ix * CJ - SPAN, iz * CJ - SPAN);
+        }
+        p.foot = foot;
     }
 
     // plate frame <-> a piece's own grid
@@ -483,7 +590,7 @@ export class Jellos {
             let has = false;
             for (let sz = 0; sz < SG; sz++) for (let sx = 0; sx < SG; sx++) {
                 const k = sz * SG + sx;
-                if (q.field[sz * 2 * G + sx * 2] <= EMPTY || sauce[k * 4 + 3] <= 0) continue;
+                if (q.field[sz * SK * G + sx * SK] <= EMPTY || sauce[k * 4 + 3] <= 0) continue;
                 sc.set(sauce.subarray(k * 4, k * 4 + 4), k * 4); has = true;
             }
             q.sauce = has ? sc : null;
@@ -493,18 +600,18 @@ export class Jellos {
 
     // sauce painted at plate-frame (x, z), radius r, colour c: onto the
     // top-most piece at each spot (wipe: the napkin takes it off)
-    sauceAt(x, z, r, c, wipe = false) {
+    sauceAt(x, z, r, c, wipe = false, pesto = 0) {
         for (const p of this.pieces) {
             if (p.held || Math.hypot(p.x - x, p.z - z) > r + SPAN * 1.42) continue;
             if (wipe && !p.sauce) continue;
             let changed = false;
             for (let sz = 0; sz < SG; sz++) for (let sx = 0; sx < SG; sx++) {
-                if (p.field[sz * 2 * G + sx * 2] <= EMPTY) continue;
-                const [px, pz] = this.fromPiece(p, sx * 2 * CJ - SPAN, sz * 2 * CJ - SPAN);
+                if (p.field[sz * SK * G + sx * SK] <= EMPTY) continue;
+                const [px, pz] = this.fromPiece(p, sx * SK * CJ - SPAN, sz * SK * CJ - SPAN);
                 const a = dabAmount(Math.hypot(px - x, pz - z), r);
                 if (a <= 0 || this.pieceAt(px, pz) !== p) continue;
                 if (wipe) wipeCell(p.sauce, sz * SG + sx, a);
-                else { p.sauce ??= new Float32Array(SG * SG * 4); paintCell(p.sauce, sz * SG + sx, c, a); }
+                else { p.sauce ??= new Float32Array(SG * SG * 4); paintCell(p.sauce, sz * SG + sx, c, a, pesto); }
                 changed = true;
             }
             if (changed) p.group.writeSauce(p);
@@ -529,9 +636,32 @@ export class Jellos {
         return gz * N + gx;
     }
     // plate + rice height (not the jellos) in the plate frame
-    floorAt(x, z) {
+    // (order: a piece's own; it also lies on rice put on food before it)
+    floorAt(x, z, order = 0) {
         const i = this.gridIndex(x, z);
-        return i < 0 ? 0 : this.guard.plateGrid[i] + this.rice.h[i];
+        return i < 0 ? 0 : this.guard.plateGrid[i] + this.rice.h[i] + (order ? this.rice.raisedBefore(i, order) : 0);
+    }
+    // the top of the noodles under a piece (plate frame), or -Infinity.
+    // `noodles` (set by js/project/project.js) gives their last read-back
+    // points: Float32Array of world xyzw (w = 1 alive), and their radius
+    noodleTop(p) {
+        const n = this.noodles?.();
+        if (!n?.pos) return -Infinity;
+        const { pos, radius } = n, m = this.guard.toLocal.value, v = this._nv ??= new THREE.Vector3();
+        let top = -Infinity;
+        for (let k = 0; k < pos.length; k += 4) {
+            if (pos[k + 3] < 0.5) continue;
+            v.set(pos[k], pos[k + 1], pos[k + 2]).applyMatrix4(m);
+            // under the piece (its footprint, with the noodle's thickness)
+            if (v.y + radius <= top) continue;
+            let inside = this.heightIn(p, v.x, v.z) > EMPTY;
+            for (let a = 0; !inside && a < 8; a++) {
+                const ang = a / 8 * Math.PI * 2, r = radius * 2;
+                inside = this.heightIn(p, v.x + Math.cos(ang) * r, v.z + Math.sin(ang) * r) > EMPTY;
+            }
+            if (inside) top = v.y + radius;
+        }
+        return top;
     }
     onPlate(x, z) {
         const i = this.gridIndex(x, z);
@@ -551,15 +681,33 @@ export class Jellos {
 
     // put a piece down with its middle at plate-frame (x, z): on another
     // piece if there's one there, otherwise on the plate
-    settle(p, x, z) {
+    settle(p, x, z, below = false) {
         const [ox, oz] = this.fromPiece(p, p.cx, p.cz, 0, 0);
         p.x = x - ox; p.z = z - oz;
-        const under = this.pieceAt(x, z, p);
-        if (under) {
-            p.y = under.y + this.heightIn(under, x, z);
+        // the highest piece anywhere under its whole footprint (not just
+        // where you clicked), so one put down on the edge of another sits on it
+        let under = null, top = -Infinity;
+        const foot = p.foot ?? [];
+        const y0 = p.y;
+        const restsOnP = (q) => { for (let r = q, n = 0; r && n < 64; r = r.on, n++) if (r === p) return true; return false; };
+        for (const q of this.pieces) {
+            if (q.held || q === p) continue;
+            if (below && q.y >= y0 - 1e-4) continue; // (falling: only onto what's lower)
+            if (restsOnP(q)) continue;               // (never onto something riding on it)
+            if (Math.hypot(q.x - p.x, q.z - p.z) > SPAN * 2.9) continue;
+            for (let i = 0; i < foot.length; i += 2) {
+                const [wx, wz] = this.fromPiece(p, foot[i], foot[i + 1]);
+                const h = this.heightIn(q, wx, wz);
+                if (h > EMPTY && q.y + h > top) { top = q.y + h; under = q; }
+            }
+        }
+        const ground = Math.max(this.floorAt(x, z, p.order), this.noodleTop(p));
+        if (under && top > ground) {
+            p.y = top;
             p.on = under; p.offX = p.x - under.x; p.offZ = p.z - under.z;
         } else {
-            p.y = this.floorAt(x, z);
+            // on the plate, or on top of noodles that were there first
+            p.y = ground;
             p.on = null;
         }
         p.vx = p.vz = 0;
@@ -590,6 +738,7 @@ export class Jellos {
         if (!p) return null;
         p.p = info;
         p.color = JELLO_COLORS[ci].name;
+        p.order = nextOrder();
         this.settle(p, L.x, L.z);
         this.kick(p, 'Place', Math.random() * 6.28, 0.25);
         return p;
@@ -654,14 +803,14 @@ export class Jellos {
         this.passRice(rice, made);
         this.passSauce(sauce, made);
         // things sitting on it fall to whatever's below now
-        if (made.length > 1) for (const q of this.pieces) if (q.on === p) this.drop(q);
+        if (made.length > 1) for (const q of this.pieces) if (q.on === p) this.fall(q);
         this.dirty = true;
         return made;
     }
 
     removePiece(p) {
         p.group.remove(p);
-        for (const q of this.pieces) if (q.on === p) this.drop(q);
+        for (const q of this.pieces) if (q.on === p) this.fall(q);
         this.dirty = true;
     }
 
@@ -756,7 +905,7 @@ export class Jellos {
         }
         this.passRice(rice, made);
         this.passSauce(sauce, made);
-        for (const q of this.pieces) if (q.on === p) this.drop(q); // what sat on it falls
+        for (const q of this.pieces) if (q.on === p) this.fall(q); // what sat on it falls
         for (const q of made) {
             // each side moves away from the cut (in the piece's own frame -> plate frame)
             const side = Math.sign((q.cx - ax) * nx + (q.cz - az) * nz) || 1;
@@ -795,7 +944,7 @@ export class Jellos {
             crumbs.total += (h - left) * CJ * CJ;
             p.field[k] = left;
             if (p.rice) p.rice[k] = 0; // (the rice on top goes with the spoonful)
-            if (p.sauce && iz % 2 === 0 && ix % 2 === 0) p.sauce[((iz / 2) * SG + ix / 2) * 4 + 3] = 0; // (and its sauce)
+            if (p.sauce && iz % SK === 0 && ix % SK === 0) p.sauce[((iz / SK) * SG + ix / SK) * 4 + 3] = 0; // (and its sauce)
         }
         if (crumbs.total < 1e-5) { this.kick(p, 'Poke', Math.random() * 6.28, 0.2); return 'poked'; }
         const made = this.split(p, crumbs);
@@ -807,6 +956,31 @@ export class Jellos {
         blob.p = p.p; blob.color = p.color;
         this.lift(blob);
         return blob;
+    }
+
+    // a piece lying on the table under a world point (fork reach around
+    // it): taken off the table and back into the plate's frame, lifted
+    grabTable(worldPoint) {
+        const r = JELLO.forkReach;
+        let got = null;
+        for (const k of [0, 0.33, 0.66, 1]) {
+            for (let a = 0; a < (k ? 16 : 1) && !got; a++) {
+                const x = worldPoint.x + Math.cos(a / 16 * 6.283) * r * k, z = worldPoint.z + Math.sin(a / 16 * 6.283) * r * k;
+                got = this.tablePieces.find((q) => !q.escape && this.heightIn(q, x, z) > EMPTY) ?? null;
+            }
+            if (got) break;
+        }
+        if (!got) return null;
+        const p = got, plate = this.groups[this.tableGroups.indexOf(p.group)];
+        const L = this.toLocal(new THREE.Vector3(p.x, p.y, p.z));
+        p.group.remove(p);
+        if (!plate.add(p)) { p.group.add?.(p); return null; }
+        p.group = plate;
+        p.onTable = false;
+        p.vx = p.vz = 0;
+        p.x = L.x; p.z = L.z; p.y = L.y;
+        this.lift(p);
+        return p;
     }
 
     // the piece you clicked on. The click lands on the plate, so look back
@@ -839,7 +1013,7 @@ export class Jellos {
     lift(p) {
         p.held = true;
         p.on = null;
-        for (const q of this.pieces) if (q.on === p) this.drop(q);
+        for (const q of this.pieces) if (q.on === p) this.fall(q);
         this.dirty = true;
     }
 
@@ -855,9 +1029,25 @@ export class Jellos {
     // let go of a held piece (or one whose support went away): over a world point, or where it is
     drop(p, worldPoint = null) {
         p.held = false;
+        p.order = nextOrder(); // (put down again: now it's the newest)
         let x, z;
         if (worldPoint) { const L = this.toLocal(worldPoint); x = L.x; z = L.z; } else [x, z] = this.fromPiece(p, p.cx, p.cz);
+        // put down off the plate: it drops onto the table there
+        if (worldPoint && !this.onPlate(x, z)) {
+            p.vx = p.vz = 0;
+            this.fallOff(p);
+            this.moving = true;
+            return;
+        }
         this.settle(p, x, z);
+        this.kick(p, 'Place', Math.random() * 6.28, 0.22);
+    }
+    // what it sat on was cut, eaten or picked up: it drops straight down onto
+    // whatever is below it (never onto pieces above it, which would send a
+    // sliced stack leapfrogging up forever)
+    fall(p) {
+        const [x, z] = this.fromPiece(p, p.cx, p.cz);
+        this.settle(p, x, z, true);
         this.kick(p, 'Place', Math.random() * 6.28, 0.22);
     }
 
@@ -877,7 +1067,7 @@ export class Jellos {
             if (p.held) continue;
             // riding on another piece
             if (p.on) {
-                if (p.on.held || !p.on.group.pieces.includes(p.on)) { this.drop(p); continue; }
+                if (p.on.held || !p.on.group.pieces.includes(p.on)) { this.fall(p); continue; }
                 const nx = p.on.x + p.offX, nz = p.on.z + p.offZ;
                 if (nx !== p.x || nz !== p.z) { p.x = nx; p.z = nz; this.dirty = true; }
                 continue;
@@ -888,8 +1078,9 @@ export class Jellos {
             // off, the tilt has to beat the rim)
             const [mx0, mz0] = this.fromPiece(p, p.cx, p.cz);
             const d = 0.04, r = JELLO.rim;
-            const gx = slope.x + r * (this.floorAt(mx0 + d, mz0) - this.floorAt(mx0 - d, mz0)) / (2 * d);
-            const gz = slope.y + r * (this.floorAt(mx0, mz0 + d) - this.floorAt(mx0, mz0 - d)) / (2 * d);
+            const o = p.order;
+            const gx = slope.x + r * (this.floorAt(mx0 + d, mz0, o) - this.floorAt(mx0 - d, mz0, o)) / (2 * d);
+            const gz = slope.y + r * (this.floorAt(mx0, mz0 + d, o) - this.floorAt(mx0, mz0 - d, o)) / (2 * d);
             const speed = Math.hypot(p.vx, p.vz);
             if (speed < 1e-3 && Math.hypot(gx, gz) < JELLO.stick) { p.vx = p.vz = 0; continue; }
             // downhill pull, minus friction, up to a top speed
@@ -918,7 +1109,7 @@ export class Jellos {
             moving = true;
             // its middle went past the plate's edge: it falls onto the table
             if (!this.onPlate(mx, mz)) { this.fallOff(p); continue; }
-            p.y = this.floorAt(mx, mz);
+            p.y = Math.max(this.floorAt(mx, mz, p.order), this.noodleTop(p)); // (stays up on noodles it's on)
         }
         // the springs
         const K = JELLO.springiness, C = JELLO.settle;
@@ -1061,9 +1252,26 @@ export class Jellos {
         return null;
     }
 
+    // the top of the jellos (and their rice) at a spot on the plate that
+    // were put down before `order`, above the plate and rice there (0: none)
+    topBefore(x, z, order) {
+        let top = 0;
+        for (const p of this.pieces) {
+            if (p.held || p.onTable || !(p.order < order)) continue;
+            if (Math.abs(x - p.x) > SPAN * 1.42 || Math.abs(z - p.z) > SPAN * 1.42) continue;
+            const h = this.heightIn(p, x, z);
+            if (h <= EMPTY) continue;
+            top = Math.max(top, p.y + h + this.riceIn(p, x, z));
+        }
+        if (top === 0) return 0;
+        const i = this.gridIndex(x, z);
+        return i < 0 ? 0 : Math.max(0, top - this.guard.plateGrid[i] - this.rice.h[i]);
+    }
+
     // share the jellos' tops with everything else (peas, noodles, rice)
     shareHeights() {
         this.dirty = false;
+        this.heightVer = (this.heightVer ?? 0) + 1; // (anchovies on top redraw)
         const others = this.rice.others, plate = this.guard.plateGrid, riceH = this.rice.h;
         if (!plate) return;
         others.fill(0);
@@ -1079,12 +1287,22 @@ export class Jellos {
             const g0z = Math.max(0, Math.floor((cz - reach + HALF) / CELL)), g1z = Math.min(N - 1, Math.ceil((cz + reach + HALF) / CELL));
             for (let gz = g0z; gz <= g1z; gz++) for (let gx = g0x; gx <= g1x; gx++) fn(gz * N + gx, gx * CELL - HALF, gz * CELL - HALF);
         };
+        // layers: where a jello rests up on noodles (put down after them),
+        // its underside, so the noodles under it stay under it
+        // (js/project/plateguard.js). 0 = it sits right on the plate / rice
+        const bottom = this.bottomGrid ??= new Float32Array(N * N);
+        const grounded = this.groundedGrid ??= new Uint8Array(N * N);
+        bottom.fill(0);
+        grounded.fill(0);
         for (const p of this.pieces) {
             if (p.held) continue;
             cells(p.x, p.z, (i, x, z) => {
                 const h = this.heightIn(p, x, z);
                 if (h <= EMPTY) return;
                 filled[i] = 1;
+                if (p.y - plate[i] - riceH[i] > 0.01) {
+                    if (!grounded[i] && (bottom[i] === 0 || p.y < bottom[i])) bottom[i] = p.y;
+                } else { grounded[i] = 1; bottom[i] = 0; }
                 const r = this.riceIn(p, x, z), jt = p.y + h;
                 if (!cover[i] || jt > coverTop[i]) { cover[i] = 1; coverTop[i] = jt; top[i] = r; }
                 const add = jt + r - plate[i] - riceH[i]; // (its rice: the noodles rest on that too)
@@ -1116,6 +1334,7 @@ export class Jellos {
         }
         this.tableTilt = this.tablePieces.some((p) => p.rice) ? toLocal.elements.slice() : null;
         this.fence?.setSource('jello', filled); // peas keep away from the jello (js/project/peafence.js)
+        this.rice.jelloBottom = bottom; // (sent with the rice's own, in rice.upload)
         this.rice.upload();
     }
 }

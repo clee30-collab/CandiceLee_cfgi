@@ -26,7 +26,7 @@ import {
 export const BOWL = {
     radius: 0.817,
     height: 0.5,
-    wall: 0.05,
+    wall: 0.022,
     flat: 0.14,
     footRadius: 0.38,
     footHeight: 0.06,
@@ -316,6 +316,10 @@ export function buildBowl(sauce, p = BOWL) {
         extent: { x: 1, z: 1 }, // frame the view like the other round plates
         heightAt,
         surface2D, // peas + noodles follow the exact handmade shape
+        // rice stays inside the rim and no higher than it (js/project/rice.js):
+        // the inside of the wall at the top, less a little for the handmade wobble
+        noodleRim: prof.rIn, // noodles can't cross the inside of the rim (js/project/noodles.js)
+        riceRim: { r: prof.rIn - 0.008, y: prof.rimY - 0.005 }, // (was 0.03 / 0.015 in: too far from the rim)
         dispose() {
             geo.dispose(); decalGeo.dispose(); decalMat.dispose();
             contactGeo.dispose(); contactMat.dispose();

@@ -17,11 +17,18 @@ import { ANCHOVY, Anchovies } from './anchovy.js';
 import { GREEN_ONION, GreenOnions } from './greenonion.js';
 import { FLAT_UTENSILS, FlatUtensils } from './flatutensils.js';
 import { UTENSIL, Utensils } from './utensils.js';
+import { CUTLERY } from './cutlery.js';
+import { addMetalPane } from './metaltex.js';
 import { RICE, Rice } from './rice.js';
 import { JELLO, JELLO_COLORS, Jellos } from './jello.js';
 import { addStain } from './stain.js';
+import { SCENE_TRAY, addSceneTray } from './scenetray.js';
+import { addDinnerPlate } from './dinnerplate.js';
+import { MAP_N, MAP_HALF } from '../peas.js';
+import { PESTO_FOOD, setPestoLook, pestoLook } from './foodsauce.js';
+import { addFoodTexPane, photoTriplanar, heightBump } from './foodtex.js';
 import * as THREE from 'three/webgpu';
-import { texture, max, min, pow } from 'three/tsl';
+import { texture, max, min, pow, PCFShadowFilter, mix, float, vec2, vec3, hash, instanceIndex, attribute, normalView, floor, clamp, abs, select } from 'three/tsl';
 
 export function start(game) {
     // food only moves when you move something: no random fidgets or
@@ -30,17 +37,52 @@ export function start(game) {
     game.params.mood.enabled = false;
     game.pane.refresh();
 
+    softShadows(game);
+    addFoodTexPane(game); // photo textures on the food (js/project/foodtex.js)
+    addMetalPane(game);   // the metal photo on the utensils, platter, tray (js/project/metaltex.js)
+
     // no intro text printed on the plate in the project (the mini game
     // keeps its own). To bring it back, delete this line.
     game.intro.slides.length = 0;
 
     addSauceLook(game);
+    // the side tray is a real steel slab on the table: lit like the rest of
+    // the scene, casting a shadow (js/project/scenetray.js)
+    addSceneTray(game);
+    // on a narrow window the plate and utensils shrink together to the
+    // right of the tray (which keeps its size) instead of going under it
+    if (game.fit) {
+        const tray = document.getElementById('tray');
+        game.fit.clearLeft = (tray?.offsetWidth ?? 200) + 16 + 20; // (tray + its 16px gap + a little air)
+        game.fitCamera();
+    }
+    {
+        const f = game.pane.kitchen.addFolder({ title: 'tray', expanded: false });
+        f.addBinding(SCENE_TRAY, 'thickness', { label: 'thickness (px)', min: 1, max: 40, step: 1 });
+        f.addBinding(SCENE_TRAY, 'corner', { label: 'rounded edges (px)', min: 0, max: 20, step: 1 });
+        f.addBinding(SCENE_TRAY, 'roughness', { label: 'shine (roughness)', min: 0, max: 1 });
+        f.addBinding(SCENE_TRAY, 'spread', { label: 'reflection spread', min: 0, max: 2 });
+        f.addBinding(SCENE_TRAY, 'tilt', { label: 'reflects (window..ceiling)', min: 0.05, max: 1 });
+        f.addBinding(SCENE_TRAY, 'lean', { label: 'reflection lean', min: -3, max: 3 });
+        f.addBinding(SCENE_TRAY, 'brightness', { min: 0.2, max: 3 });
+        f.addBinding(SCENE_TRAY, 'metalSize', { label: 'metal photo size', min: 0.1, max: 1 });
+    }
+    addDinnerPlate(game); // a bigger middle, a narrower rim (js/project/dinnerplate.js)
     addSteelPlatter(game);
     addPaperPlate(game);
     addBowl(game);
     addStain(game).catch((err) => console.warn('title stain:', err));
     // the controls panel is hidden for now (set SHOW_PANEL to true to bring it back)
     if (!SHOW_PANEL) document.getElementById('pane')?.style.setProperty('display', 'none');
+    // no plate tilting in the project: the tilt keys (WASD / arrows) are
+    // caught before js/main.js sees them (Escape, Space etc. still work).
+    // Set CAN_TILT to true to bring tilting back
+    if (!CAN_TILT) {
+        const TILT = new Set(['w', 'a', 's', 'd', 'W', 'A', 'S', 'D', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+        window.addEventListener('keydown', (e) => {
+            if (TILT.has(e.key) && !e.target.closest?.('input, textarea')) { e.stopImmediatePropagation(); e.preventDefault(); }
+        }, true);
+    }
     // no title / prompt / "rendering with" text over the table (the stain is the title)
     document.getElementById('title')?.style.setProperty('display', 'none');
     const rest = addResting(game);
@@ -66,8 +108,15 @@ export function start(game) {
     utensils.rice = addRice(game, guard);
     utensils.guard = guard; // utensils only touch food on the plate
     utensils.jellos = addJellos(game, rest, guard, utensils.rice);
+    // jello put down after the noodles lands on top of them (layered in order)
+    utensils.jellos.noodles = () => noodles.cpu;
     utensils.anchovies = addAnchovies(game, rest, guard, utensils.rice, utensils.jellos.fence);
+    utensils.anchovies.jellos = utensils.jellos; // (anchovies lie on jellos put down before them)
     utensils.onions = addGreenOnions(game, rest, guard, utensils.rice, utensils.jellos.fence);
+    utensils.onions.jellos = utensils.jellos; // (onions lie on jellos put down before them)
+    // rice put down on these lies on top of them
+    utensils.rice.foodTops = () => [utensils.anchovies.tops, utensils.onions.tops];
+    utensils.rice.noodles = () => noodles.cpu;
     addSauceOnFood(game, utensils.rice, [utensils.jellos, utensils.anchovies, utensils.onions]);
     addPeaGuard(game, rest, guard);
 }
@@ -81,12 +130,17 @@ function addUtensils(game, noodles) {
     const cursor = f.addFolder({ title: 'cursor' });
     cursor.addBinding(UTENSIL, 'size', { label: 'size (px)', min: 80, max: 400, step: 1 });
     cursor.addBinding(UTENSIL, 'tilt', { label: 'lean', min: -60, max: 60 });
-    cursor.addBinding(UTENSIL, 'shadow', { min: 0, max: 0.8 });
+    cursor.addBinding(UTENSIL, 'shadow', { min: 0, max: 1 });
     cursor.on('change', () => utensils.clearSprites());
     f.addBinding(UTENSIL, 'lift', { label: 'hold height', min: 0.03, max: 0.5 });
     f.addBinding(UTENSIL, 'forkReach', { label: 'fork reach', min: 0.02, max: 0.2 });
     f.addBinding(UTENSIL, 'spoonRadius', { label: 'spoon radius', min: 0.04, max: 0.35 });
     f.addBinding(UTENSIL, 'sauceFade', { label: 'spoon thins sauce', min: 0, max: 1 });
+    f.addBinding(UTENSIL, 'trashEdge', { label: 'trash: window edge width', min: 0.01, max: 0.15 });
+    f.addBinding(UTENSIL, 'trashTime', { label: 'trash: fly-off time (s)', min: 0.15, max: 1.5 });
+    f.addBinding(CUTLERY, 'color', { label: 'steel colour' });
+    f.addBinding(CUTLERY, 'bright', { label: 'steel brightness', min: 0.6, max: 2 });
+    f.addBinding(CUTLERY, 'roughness', { label: 'steel satin (0 = mirror)', min: 0, max: 1 });
     f.addBinding(UTENSIL, 'knifeLine', { label: 'knife line' });
     f.addBinding(UTENSIL, 'knifeWidth', { label: 'knife line px', min: 0.5, max: 4 });
     f.addBinding(UTENSIL, 'knifeX', { label: 'knife on table x', min: 1.1, max: 2.6 }).on('change', () => utensils.placeKnife());
@@ -104,6 +158,43 @@ function addUtensils(game, noodles) {
 // few smooth blobs instead of lots of sharp little ridges (the "low poly"
 // look for a painted layer: fewer, softer shapes).
 // GPU cost: none. The blur is a small CPU canvas step, only while painting.
+// sauces painted over each other mix like wet paint (js/project/project.js, addSauceLook)
+// ---- soft shadow edges (food shadows were stair-stepped) ----
+// The renderer's "soft" shadow mode only blurs across one shadow-map
+// pixel (it ignores each light's shadow radius), so the edges of the
+// jello's and other food's shadows showed the map's pixels. Here each
+// shadow-casting light uses the PCF filter instead: 17 samples spread
+// over its radius (main.js sets 6 on the spot, 4 on the window light).
+// Project only: the mini game keeps its shadows as they were.
+export const SHADOWS = {
+    soft: true,
+    spotRadius: 6,      // spot light: how soft (shadow-map pixels)
+};
+function softShadows(game) {
+    const lights = [];
+    game.scene.traverse((o) => { if (o.isLight && o.shadow) lights.push(o); });
+    const apply = () => {
+        for (const l of lights) l.shadow.filterNode = SHADOWS.soft ? PCFShadowFilter : null;
+        // the shadow may already be built (the first frames are drawn before
+        // the project starts): switch it off for a frame and back on, so it's
+        // built again with this filter
+        const on = lights.filter((l) => l.castShadow);
+        for (const l of on) l.castShadow = false;
+        requestAnimationFrame(() => requestAnimationFrame(() => { for (const l of on) l.castShadow = true; }));
+    };
+    apply();
+    const spot = lights.find((l) => l.isSpotLight);
+    game.onFrame?.(() => { if (spot) spot.shadow.radius = SHADOWS.spotRadius; });
+    const f = game.pane.kitchen.addFolder({ title: 'shadows', expanded: false });
+    f.addBinding(SHADOWS, 'soft', { label: 'soft edges' }).on('change', apply);
+    f.addBinding(SHADOWS, 'spotRadius', { label: 'softness', min: 1, max: 16 });
+}
+
+export const SAUCE_MIX = {
+    wet: 0.45,  // how much one stroke of a new colour covers another sauce: low = they mix
+                // more (go over it again for more), 1 = it covers at once, no mixing
+};
+
 export const SAUCE_LOOK = {
     bump: 1.1,    // how 3D the sauce looks (the shared default is 3)
     smooth: 6,    // px of blur on the sauce's thickness: higher = softer, blobbier
@@ -112,13 +203,17 @@ export const SAUCE_LOOK = {
     shine: 0.25,  // how much glossier thick sauce gets (the shared default is 0.6)
     ketchup: '#a0100a', // project ketchup colour (deep red)
     spreadTime: 3,      // paper plate: seconds fresh sauce keeps spreading, then it stops
+    soakIn: 1.2,        // paper plate: seconds before fresh sauce is fully soaking (it starts
+                        // sharp and eases into the spread, instead of blurring at once)
     spread: 6,          // paper plate: how far it blurs outward each half second (px)
     minRough: 0.45, // never shinier than this: below ~0.3 the sauce turns into a
                     // mirror of the room (hard white highlights + near-black reflections)
 };
 // the pesto brush (see addSauceLook): oil wash + solid bits
 // the Tweakpane controls panel: hidden until it's wanted again
-const SHOW_PANEL = false;
+const SHOW_PANEL = true;
+// tilting the plate with WASD / the arrow keys (off in the project for now)
+const CAN_TILT = false;
 
 export const PESTO = {
     on: true,
@@ -194,8 +289,10 @@ function addSauceLook(game) {
         .on('change', () => { params.sauce.gloss = SAUCE_LOOK.shine; pane.refresh(); });
     f.addBinding(SAUCE_LOOK, 'spreadTime', { label: 'paper: spread for (s)', min: 0, max: 10 });
     f.addBinding(SAUCE_LOOK, 'spread', { label: 'paper: spread blur', min: 0, max: 10 });
+    f.addBinding(SAUCE_LOOK, 'soakIn', { label: 'paper: starts spreading over (s)', min: 0.1, max: 5 });
     f.addBinding(SAUCE_LOOK, 'minRough', { label: 'least rough', min: 0, max: 1 })
         .on('change', () => { sauce.dirty = true; });
+    f.addBinding(SAUCE_MIX, 'wet', { label: 'new sauce covers (low = mix)', min: 0.05, max: 1 });
     const copy = f.addButton({ title: 'copy settings' });
     copy.on('click', () => copySettings(copy, 'SAUCE_LOOK', SAUCE_LOOK, 'project.js'));
 
@@ -216,15 +313,22 @@ function addSauceLook(game) {
     ink.width = ink.height = S;
     const ictx = ink.getContext('2d');
     // ---- paper plate soaking: a short, soft blur, then it stops ----
-    // Fresh sauce is "wet" (its own mask, stamped with every dab). While
-    // wet, each soak step (every half second, paper plate only) blurs the
-    // sauce a little where it's wet: it spreads outward and the spread
-    // part gets more see-through toward its edge, like ink in paper. The
-    // wetness dries over `spreadTime` seconds, and then that sauce never
-    // moves again. New sauce is wet again (only where you paint).
+    // Fresh sauce is "fresh" (its own mask, stamped with every dab): it
+    // starts sharp, and over `soakIn` seconds turns "wet". While wet, the
+    // sauce blurs a little at a time (10 small steps a second, paper plate
+    // only): it spreads outward and the spread part gets more see-through
+    // toward its edge, like ink in paper. The wetness dries over
+    // `spreadTime` seconds, and then that sauce never moves again.
+    // (The shared page soaks in one big step every half second, which made
+    // fresh sauce jump from sharp to blurry; that's replaced here.)
+    // Cost: CPU canvas work, only while some sauce is still soaking.
     const wet = document.createElement('canvas');
     wet.width = wet.height = S;
     const wctx = wet.getContext('2d');
+    const fresh = document.createElement('canvas');
+    fresh.width = fresh.height = S;
+    const fctx = fresh.getContext('2d');
+    let soakLeft = 0; // seconds of soaking left (0 = nothing wet: no work)
     const tmp = document.createElement('canvas');
     tmp.width = tmp.height = S;
     const tctx = tmp.getContext('2d');
@@ -248,8 +352,57 @@ function addSauceLook(game) {
     sauce.speckCanvas = specks; // (the spoon thins these too)
     const isPesto = (opts) => opts.mode === 'paint' && PESTO.on && opts.color === params.sauce.colors.pesto;
     const rgba = (hex, a) => {
-        const c = new THREE.Color(hex);
+        // (as the colour is written: THREE.Color keeps it in linear light,
+        // which as canvas numbers would be a much darker colour)
+        const c = new THREE.Color(hex).getRGB(new THREE.Color(), THREE.SRGBColorSpace);
         return `rgba(${Math.round(c.r * 255)},${Math.round(c.g * 255)},${Math.round(c.b * 255)},${a})`;
+    };
+    // lay a dab's colour into the ink picture, like wet paint:
+    //  1. under the dab, the colour already there counts only as much as
+    //     that sauce is thick (thin edges and bare plate count for nothing,
+    //     so an old colour that reaches past its sauce can't show through)
+    //  2. the rest is filled with the new colour
+    //  3. then a soft wash of the new colour on top, a little per dab, so
+    //     over another sauce the two mix and the new one takes over only
+    //     where you keep painting
+    // Call it BEFORE the dab adds its own thickness.
+    const inkDab = (x, y, r, color) => {
+        const R = r * 1.4, b = Math.ceil(R) + 1;
+        const x0 = Math.max(0, Math.floor(x - b)), y0 = Math.max(0, Math.floor(y - b));
+        const w = Math.min(S, Math.ceil(x + b)) - x0, h = Math.min(S, Math.ceil(y + b)) - y0;
+        if (w <= 0 || h <= 0) return;
+        // how thick the sauce is here, boosted (stacked 4x: 1-(1-a)^4) so
+        // ordinary sauce counts as fully there; only the thin, nearly
+        // invisible edge lets its colour go. (Exactly solid = no change, so
+        // painting over the same sauce again and again can't slowly darken
+        // it through rounding.)
+        tctx.save();
+        tctx.globalCompositeOperation = 'copy';
+        tctx.drawImage(sauce.colorCanvas, x0, y0, w, h, x0, y0, w, h);
+        tctx.globalCompositeOperation = 'source-over';
+        for (let k = 0; k < 3; k++) tctx.drawImage(sauce.colorCanvas, x0, y0, w, h, x0, y0, w, h);
+        tctx.restore();
+        ictx.save();
+        ictx.beginPath();
+        ictx.arc(x, y, R, 0, Math.PI * 2);
+        ictx.clip();
+        ictx.globalCompositeOperation = 'destination-in';
+        ictx.drawImage(tmp, x0, y0, w, h, x0, y0, w, h);
+        ictx.globalCompositeOperation = 'destination-over';
+        ictx.fillStyle = color;
+        ictx.fillRect(x0, y0, w, h);
+        ictx.restore();
+        // (a stroke stamps a dab every 0.3 radius, so ~7 dabs pile up on
+        // each spot: each lays on its share of `wet`)
+        const per = SAUCE_MIX.wet >= 1 ? 1 : 1 - (1 - SAUCE_MIX.wet) ** 0.2;
+        const wash = ictx.createRadialGradient(x, y, 0, x, y, r);
+        wash.addColorStop(0, rgba(color, per));
+        wash.addColorStop(0.5, rgba(color, per * 0.8));
+        wash.addColorStop(1, rgba(color, 0));
+        ictx.fillStyle = wash;
+        ictx.beginPath();
+        ictx.arc(x, y, r, 0, Math.PI * 2);
+        ictx.fill();
     };
     const jitter = (hex, amount) => {
         const c = new THREE.Color(hex);
@@ -281,8 +434,10 @@ function addSauceLook(game) {
 
     const pestoDab = (u, v, radius, opts) => {
         sauce.onPaint?.(u, v, radius, opts?.color ?? PESTO.oilColor);
+        if (sauce.onFood?.(u, v)) return; // (it's on the food, not the plate under it)
         const x = u * S, y = (1 - v) * S, R = radius * S;
-        // oil: how see-through each spot is (sauce picture)...
+        inkDab(x, y, R, PESTO.oilColor); // its colour (ink picture)
+        // oil: how see-through each spot is (sauce picture)
         const c = sauce.color;
         c.globalCompositeOperation = 'source-over';
         for (let k = 0; k < PESTO.blobs; k++) {
@@ -291,16 +446,12 @@ function addSauceLook(game) {
             const al = PESTO.oil * (0.35 + Math.random() * 0.65);
             blob(c, x + Math.cos(a) * d, y + Math.sin(a) * d, br, rgba(PESTO.oilColor, al), rgba(PESTO.oilColor, 0));
         }
-        // ...its colour (ink picture, solid)
-        ictx.fillStyle = PESTO.oilColor;
-        ictx.beginPath();
-        ictx.arc(x, y, R * 1.4, 0, Math.PI * 2);
-        ictx.fill();
-        // fresh = wet (paper plate soaking)
-        wctx.fillStyle = '#fff';
-        wctx.beginPath();
-        wctx.arc(x, y, R * 1.3, 0, Math.PI * 2);
-        wctx.fill();
+        // fresh (paper plate soaking)
+        fctx.fillStyle = '#fff';
+        fctx.beginPath();
+        fctx.arc(x, y, R * 1.3, 0, Math.PI * 2);
+        fctx.fill();
+        soakLeft = SAUCE_LOOK.soakIn * 3 + SAUCE_LOOK.spreadTime;
         // a thin, smooth film of height (oil is flat and shiny), bits raised
         const H = sauce.heightCanvas.width / S, h = sauce.height;
         h.globalCompositeOperation = 'source-over';
@@ -331,11 +482,16 @@ function addSauceLook(game) {
         sauce.dirty = true;
     };
 
-    // the pesto stroke: spacing, taper at the start, thinner when fast
+    // every sauce's stroke (pesto's brush feel, for ketchup and mustard
+    // too): it starts thin and swells (taper), a fast stroke is thinner than
+    // a slow one (like pen pressure), and holding still doesn't keep
+    // pouring. Ketchup / mustard also get thinner (less piled up) where the
+    // stroke is thin. (Wiping is unchanged.)
     const stroke = { len: 0, last: null };
     const line = sauce.line.bind(sauce);
     sauce.line = (a, b, opts) => {
-        if (!isPesto(opts)) { stroke.last = null; return line(a, b, opts); }
+        if (opts.mode !== 'paint') { stroke.last = null; return line(a, b, opts); }
+        const pesto = isPesto(opts);
         const fresh = !stroke.last || stroke.last.x !== a.x || stroke.last.y !== a.y;
         if (fresh) stroke.len = 0;
         stroke.last = { x: b.x, y: b.y };
@@ -343,18 +499,25 @@ function addSauceLook(game) {
         if (!fresh && d < 1e-6) return; // holding still: no more oil
         const speed = d / opts.radius; // brush widths moved this frame
         const thin = 1 / (1 + speed * PESTO.speedThin);
-        const steps = Math.max(1, Math.ceil(d / (opts.radius * PESTO.spacing)));
+        // (ketchup / mustard keep their own dab spacing: their colour mixing counts on it)
+        const steps = Math.max(1, Math.ceil(d / (opts.radius * (pesto ? PESTO.spacing : 0.3))));
         for (let i = 1; i <= steps; i++) {
             const t = i / steps;
             stroke.len += d / steps;
             const taper = Math.min(1, PESTO.taper + (1 - PESTO.taper) * stroke.len / (opts.radius * 6));
-            pestoDab(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, opts.radius * taper * thin, opts);
+            const k = taper * thin, u = a.x + (b.x - a.x) * t, v = a.y + (b.y - a.y) * t;
+            if (pesto) pestoDab(u, v, opts.radius * k, opts);
+            else sauce.stamp(u, v, { ...opts, radius: opts.radius * k, thickness: (opts.thickness ?? 0.3) * k });
         }
     };
 
     // a plate change clears the bits too
     const reset = sauce.reset.bind(sauce);
-    sauce.reset = (...args) => { kctx.clearRect(0, 0, S, S); stroke.last = null; return reset(...args); };
+    sauce.reset = (...args) => {
+        kctx.clearRect(0, 0, S, S); wctx.clearRect(0, 0, S, S); fctx.clearRect(0, 0, S, S);
+        stroke.last = null; soakLeft = 0;
+        return reset(...args);
+    };
 
     const pf = pane.kitchen.addFolder({ title: 'pesto brush', expanded: false });
     pf.addBinding(PESTO, 'on', { label: 'oily pesto brush' });
@@ -366,15 +529,26 @@ function addSauceLook(game) {
     pf.addBinding(PESTO, 'clump', { label: 'clumps', min: 0, max: 1 });
     pf.addBinding(PESTO, 'nut', { label: 'nut colour' });
     pf.addBinding(PESTO, 'spacing', { label: 'stamp spacing', min: 0.1, max: 1.5 });
-    pf.addBinding(PESTO, 'taper', { label: 'start thickness', min: 0.1, max: 1 });
-    pf.addBinding(PESTO, 'speedThin', { label: 'thinner when fast', min: 0, max: 2 });
+    pf.addBinding(PESTO, 'taper', { label: 'start thickness (all sauces)', min: 0.1, max: 1 });
+    pf.addBinding(PESTO, 'speedThin', { label: 'thinner when fast (all sauces)', min: 0, max: 2 });
+    // pesto painted over food: the same oil + bits (js/project/foodsauce.js)
+    const pestoFood = () => setPestoLook({ oil: PESTO.oilColor, green: params.sauce.colors.pesto, nut: PESTO.nut });
+    pestoFood();
+    pf.addBinding(PESTO_FOOD, 'bits', { label: 'on food: bits', min: 0, max: 1 });
+    pf.addBinding(PESTO_FOOD, 'oil', { label: 'on food: oil tint', min: 0, max: 1 });
+    pf.addBinding(PESTO_FOOD, 'size', { label: 'on food: bit size', min: 0.5, max: 6 });
+    pf.on('change', pestoFood);
+    pane.on?.('change', pestoFood); // (the pesto colour lives in kitchen -> sauce)
     const pcopy = pf.addButton({ title: 'copy pesto settings' });
     pcopy.on('click', () => copySettings(pcopy, 'PESTO', PESTO, 'project.js'));
 
     const stamp = sauce.stamp.bind(sauce);
     sauce.stamp = (u, v, opts) => {
-        stamp(u, v, opts);
+        // on food: the sauce goes on the food only, not the plate under it
+        if (opts.mode !== 'erase' && sauce.onFood?.(u, v)) { sauce.onPaint?.(u, v, opts.radius, opts.color); return; }
         const x = u * S, y = (1 - v) * S, r = opts.radius * S;
+        if (opts.mode !== 'erase') inkDab(x, y, r, opts.color); // (before the dab adds its thickness)
+        stamp(u, v, opts);
         // another sauce (or wiping) covers the pesto bits under it
         kctx.save();
         kctx.globalCompositeOperation = 'destination-out';
@@ -384,14 +558,11 @@ function addSauceLook(game) {
         kctx.restore();
         if (opts.mode === 'erase') { sauce.onWipe?.(u, v, opts.radius); return; } // (wipes the food too)
         sauce.onPaint?.(u, v, opts.radius, opts.color); // (the rice, jello, fish, onions: sauce on top of them)
-        ictx.fillStyle = opts.color;
-        ictx.beginPath();
-        ictx.arc(x, y, r * 1.4, 0, Math.PI * 2);
-        ictx.fill();
-        wctx.fillStyle = '#fff';
-        wctx.beginPath();
-        wctx.arc(x, y, r * 1.3, 0, Math.PI * 2);
-        wctx.fill();
+        fctx.fillStyle = '#fff';
+        fctx.beginPath();
+        fctx.arc(x, y, r * 1.3, 0, Math.PI * 2);
+        fctx.fill();
+        soakLeft = SAUCE_LOOK.soakIn * 3 + SAUCE_LOOK.spreadTime;
     };
 
     // blur `canvas` toward a blurred copy of itself, only where it's wet:
@@ -412,32 +583,57 @@ function addSauceLook(game) {
         ctx.restore();
     };
 
-    sauce.soak = () => {
-        const steps = Math.max(1, SAUCE_LOOK.spreadTime / 0.5); // (main.js soaks every 0.5 s)
-        const px = SAUCE_LOOK.spread;
-        if (px > 0) {
+    // one small soak step, `f` = its share of half a second (the old step)
+    const soakStep = (f) => {
+        // fresh sauce turns wet bit by bit
+        const k = 1 - Math.exp(-(f * 0.5) / Math.max(0.05, SAUCE_LOOK.soakIn));
+        wctx.save();
+        wctx.globalAlpha = k;
+        wctx.drawImage(fresh, 0, 0);
+        wctx.restore();
+        fctx.save();
+        fctx.globalCompositeOperation = 'destination-out';
+        fctx.fillStyle = `rgba(0,0,0,${k})`;
+        fctx.fillRect(0, 0, S, S);
+        fctx.restore();
+        // (small blurs add up like one big one: radius x sqrt(share))
+        const px = SAUCE_LOOK.spread * Math.sqrt(f);
+        if (px > 0.05) {
             blurWhereWet(sauce.colorCanvas, px);
             blurWhereWet(sauce.heightCanvas, px);
             // the ink keeps ahead of the spread (solid copies nudged outward,
             // tucked under what's there, so colours never mix into grey)
+            const n = Math.max(1, Math.round(px));
             ictx.save();
             ictx.globalCompositeOperation = 'destination-over';
-            for (const [dx, dy] of [[px, 0], [-px, 0], [0, px], [0, -px]]) ictx.drawImage(ink, dx, dy);
+            for (const [dx, dy] of [[n, 0], [-n, 0], [0, n], [0, -n]]) ictx.drawImage(ink, dx, dy);
             ictx.restore();
         }
         // the wet area follows the spread a little, and dries
         wctx.save();
         wctx.globalCompositeOperation = 'copy';
-        wctx.filter = `blur(${Math.max(px, 1) * 0.5}px)`;
+        wctx.filter = `blur(${Math.max(SAUCE_LOOK.spread, 1) * 0.5 * Math.sqrt(f)}px)`;
         wctx.drawImage(wet, 0, 0);
         wctx.restore();
+        const steps = Math.max(1, SAUCE_LOOK.spreadTime / 0.5);
         wctx.save();
         wctx.globalCompositeOperation = 'destination-out';
-        wctx.fillStyle = `rgba(0,0,0,${Math.min(1, 1.2 / steps)})`;
+        wctx.fillStyle = `rgba(0,0,0,${1 - (1 - Math.min(1, 1.2 / steps)) ** f})`;
         wctx.fillRect(0, 0, S, S);
         wctx.restore();
         sauce.dirty = true;
     };
+    sauce.soak = () => {}; // (the shared half-second soak: replaced by the steps below)
+    const STEP = 0.1;
+    let soakTimer = 0;
+    game.onFrame((dt) => {
+        if (soakLeft <= 0 || !game.plate?.def?.soaks) return;
+        soakTimer += dt;
+        if (soakTimer < STEP) return;
+        soakLeft -= soakTimer;
+        soakStep(soakTimer / 0.5);
+        soakTimer = 0;
+    });
     const shown = document.createElement('canvas');
     shown.width = shown.height = S;
     const sctx2 = shown.getContext('2d');
@@ -484,6 +680,56 @@ function addSauceLook(game) {
     game.peas.mesh.material.transparent = true;
     game.peas.mesh.material.depthWrite = true;
     game.peas.mesh.renderOrder = 2;
+    peaPhoto(game);
+}
+
+// ---- where a noodle drops in a bowl ----
+// Outside the bowl's rim: nowhere (no noodle). Inside but near the wall: a
+// little further in, so the whole loose strand lands inside the bowl and
+// isn't snapped in by the rim's wall (that flung it across the bowl).
+// Not a bowl: right where the mouse is.
+const NOODLE_SPREAD = 0.4; // about how far a dropped strand reaches from its middle
+function bowlDrop(plate, point) {
+    const rim = plate?.noodleRim;
+    if (!rim) return point;
+    const L = plate.tilt.worldToLocal(point.clone());
+    const r = Math.hypot(L.x, L.z);
+    if (r > rim) return null;
+    const keep = Math.max(0, rim - NOODLE_SPREAD);
+    if (r > keep) { L.x *= keep / r; L.z *= keep / r; }
+    return plate.tilt.localToWorld(L);
+}
+
+// ---- the peas wear the pea photo (js/project/foodtex.js) ----
+// Wrapped from three sides and blended (no seam on a ball), each pea
+// turned to a different part of the picture. Sauce on a pea still covers
+// it like before. Project only: js/peas.js and the mini game are untouched,
+// this just swaps the peas' colour and normal from here.
+function peaPhoto(game) {
+    const peas = game.peas, mat = peas.mesh.material;
+    const id = float(instanceIndex);
+    const coat = peas.coat.toAttribute();
+    const old = mix(peas.u.color, peas.u.color.mul(0.7), hash(id.add(9.1)));
+    const spot = vec2(hash(id.add(1.1)), hash(id.add(2.2))); // (each pea: its own part of the photo, never repeated)
+    // (the ball's own points, not where the pea is now: the picture stays put on it)
+    const p = photoTriplanar('peas', attribute('position', 'vec3').mul(0.5), attribute('normal', 'vec3'), old, spot);
+    // pesto on a pea: its oil + little bits, like on the other food. How much
+    // of the coat is pesto rides in its blue (js/peas.js paintPesto)
+    peas.u.paintPesto.value = 0; // (turn the pesto tracking on; the mini game leaves it off)
+    const kP = floor(coat.z.mul(0.5));
+    const coatRGB = clamp(vec3(coat.x, coat.y, coat.z.sub(kP.mul(2))), 0, 1);
+    const pesto = clamp(kP.div(255), 0, 1);
+    // where on the pea, in pesto-bit cells (0.01 across, like the noodles):
+    // the ball's own points seen from its most-facing side, so the bits
+    // stay put on the pea as it rolls; each pea a different patch
+    const ball = attribute('position', 'vec3'), n = abs(attribute('normal', 'vec3'));
+    const side = select(n.x.greaterThan(max(n.y, n.z)), ball.yz, select(n.y.greaterThan(n.z), ball.xz, ball.xy));
+    const at = side.mul(peas.u.radius.div(0.01)).add(vec2(hash(id.add(5.5)), hash(id.add(6.6))).mul(40));
+    const photo = p.color.mul(mix(float(1), float(0.82), hash(id.add(9.1))));
+    const sauceCol = mix(coatRGB, pestoLook(photo, at, 1.6), pesto);
+    mat.colorNode = mix(photo, sauceCol, coat.w.mul(0.9));
+    mat.normalNode = heightBump(p.height.mul(0.0006), normalView);
+    mat.needsUpdate = true;
 }
 
 // ---- peas never show inside the plate (js/project/peaguard.js) ----
@@ -511,6 +757,20 @@ export const REST = {
     calm: 6,       // how much extra damping while settling
 };
 
+// how the peas feel: heavier, grippy, not skating like on glass. Set over
+// the shared pea settings when the project starts (the mini game keeps its own)
+export const PEA_FEEL = {
+    damping: 7,     // slows rolling peas (was 4)
+    friction: 1.5,  // steady braking on whatever they lie on; slow peas stop dead (was none)
+    stiffness: 2.5, // how hard touching peas push apart (was 6: lower = no jumpy shoving)
+    bounce: 0.05,   // how much a dropped pea springs back up (was 0.25)
+    // a pea squeezed by several others gets a share of their pushes, not the
+    // full sum (0 = full sum, as before; 1 = the average). The full sum
+    // overshot in a packed heap against food, so those peas shook; the full
+    // average let peas sink into each other.
+    share: 0.4,
+};
+
 function addResting(game) {
     const { peas, pointer, pane } = game;
     const state = { asleep: false, calm: 0, quiet: 0, busy: [], late: [] };
@@ -518,6 +778,15 @@ function addResting(game) {
     // things to run right after the peas step: by then the plate's tilt
     // for this frame is applied (the noodles need it to stay out of the plate)
     state.afterTilt = (fn) => state.late.push(fn);
+
+    const feel = () => {
+        game.params.peas.damping = PEA_FEEL.damping;
+        game.params.peas.stiffness = PEA_FEEL.stiffness;
+        peas.u.friction.value = PEA_FEEL.friction;
+        peas.u.bounce.value = PEA_FEEL.bounce;
+        peas.u.shareContacts.value = PEA_FEEL.share;
+    };
+    feel();
 
     game.onFrame((dt) => {
         const tilted = peas.u.tiltSlope.value.lengthSq() > 1e-8;
@@ -542,6 +811,13 @@ function addResting(game) {
     f.addBinding(REST, 'settle', { label: 'settle time', min: 0.2, max: 4 });
     f.addBinding(REST, 'calm', { label: 'settle damping', min: 0, max: 20 });
     f.addBinding(state, 'asleep', { readonly: true, label: 'resting now' });
+    const pf = pane.kitchen.addFolder({ title: 'pea feel', expanded: false });
+    pf.addBinding(PEA_FEEL, 'damping', { label: 'rolling damping', min: 0, max: 20 });
+    pf.addBinding(PEA_FEEL, 'friction', { min: 0, max: 6 });
+    pf.addBinding(PEA_FEEL, 'stiffness', { label: 'push apart', min: 0.5, max: 10 });
+    pf.addBinding(PEA_FEEL, 'bounce', { min: 0, max: 0.6 });
+    pf.addBinding(PEA_FEEL, 'share', { label: 'crowd push share', min: 0, max: 1 });
+    pf.on('change', feel);
     return state;
 }
 
@@ -584,13 +860,11 @@ function addSteelPlatter(game) {
     const metal = f.addFolder({ title: 'metal' });
     metal.addBinding(PLATTER, 'color');
     metal.addBinding(PLATTER, 'roughness', { min: 0, max: 1 });
-    metal.addBinding(PLATTER, 'brushed', { min: 0, max: 1 });
     metal.on('change', () => {
         const m = game.plate?.type === 'platter' ? game.plate.steel : null;
         if (!m) return;
         m.color.set(PLATTER.color);
         m.roughness = PLATTER.roughness;
-        m.anisotropy = PLATTER.brushed;
     });
 
     // copy the numbers to paste over PLATTER in js/project/platter.js
@@ -729,7 +1003,7 @@ function addBowl(game) {
     const shape = f.addFolder({ title: 'shape' });
     shape.addBinding(BOWL, 'radius', { min: 0.6, max: 1.1 });
     shape.addBinding(BOWL, 'height', { min: 0.2, max: 0.8 });
-    shape.addBinding(BOWL, 'wall', { label: 'wall thickness', min: 0.02, max: 0.1 });
+    shape.addBinding(BOWL, 'wall', { label: 'wall thickness', min: 0.01, max: 0.1 });
     shape.addBinding(BOWL, 'flat', { label: 'flat bottom', min: 0, max: 0.5 });
     shape.addBinding(BOWL, 'footRadius', { label: 'foot size', min: 0.2, max: 0.6 });
     shape.addBinding(BOWL, 'footHeight', { label: 'foot height', min: 0.02, max: 0.15 });
@@ -805,7 +1079,7 @@ function addRice(game, guard) {
     f.addBinding(RICE, 'spoonDepth', { label: 'spoon depth', min: 0.01, max: 0.2 });
     f.addBinding(RICE, 'knifeDepth', { label: 'knife groove', min: 0, max: 1 });
     f.addBinding(RICE, 'color', { label: 'tint' });
-    f.addBinding(RICE, 'texScale', { label: 'grain size (more = smaller)', min: 0.5, max: 8 });
+    f.addBinding(RICE, 'texScale', { label: 'grain size (photo width)', min: 0.3, max: 3.2 });
     f.addBinding(RICE, 'bump', { label: 'grain bump', min: 0, max: 2 });
     f.addBinding(RICE, 'roughness', { min: 0, max: 1 });
     f.addBinding(RICE, 'sideShade', { label: 'shade on sides', min: 0, max: 1 });
@@ -816,7 +1090,17 @@ function addRice(game, guard) {
     copy.on('click', () => copySettings(copy, 'RICE', RICE, 'rice.js'));
 
     // sauce painted from now on, over rice, colours that rice
-    game.sauce.onPaint = (u, v, r) => rice.sauced(u, v, r);
+    // (its own colour, like the jellos: js/project/rice.js `sauce`)
+    const tint = new THREE.Color();
+    game.sauce.onPaint = (u, v, r, color) => {
+        if (!color) return;
+        tint.set(color);
+        const pesto = PESTO.on && color === game.params.sauce.colors.pesto ? 1 : 0;
+        rice.sauced(u, v, r, tint, pesto);
+        if (game.noodles) game.noodles.u.paintPesto.value = pesto; // (noodles: oil + bits too)
+        game.peas.u.paintPesto.value = pesto; // (peas too)
+    };
+    game.sauce.onWipe = (u, v, r) => rice.sauced(u, v, r, null);
 
     game.rice = rice; // for poking at from the console
     return rice;
@@ -831,6 +1115,8 @@ function addJellos(game, rest, guard, rice) {
     // after the peas move (before anything that draws them)
     const fence = jellos.fence = new PeaFence(game.peas);
     rest.late.unshift((renderer) => fence.step(renderer));
+    rice.fence = fence; // peas keep away from the rice piles too
+    rice.upload();
     const fenceSwitch = () => { rice.peasFeelOthers = !PEA_FENCE.on; jellos.dirty = true; };
     fenceSwitch();
 
@@ -881,8 +1167,7 @@ function addJellos(game, rest, guard, rice) {
     f.addBlade({ view: 'separator' });
     f.addBinding(PEA_FENCE, 'on', { label: 'peas keep away' }).on('change', fenceSwitch);
     f.addBinding(PEA_FENCE, 'gap', { label: 'pea gap', min: 0, max: 0.06 });
-    f.addBinding(PEA_FENCE, 'ease', { label: 'pea ease-out', min: 0.05, max: 1 });
-    f.addBinding(PEA_FENCE, 'stick', { label: 'pea keeps speed', min: 0, max: 1 });
+    f.addBinding(PEA_FENCE, 'ease', { label: 'pea deep ease-out', min: 0.05, max: 1 });
     f.addBinding(JELLO, 'bounce', { label: 'fall-off hop', min: 0, max: 0.2 });
     f.addBinding(JELLO, 'clearance', { label: 'lands past rim', min: 0, max: 0.3 });
     f.addBlade({ view: 'separator' });
@@ -922,20 +1207,42 @@ function addNoodles(game, rest, guard) {
 
     let lastPlate = null;
     let dropTimer = 0;
+    // painting sauce or dropping peas can't move a noodle: then the noodles
+    // only take on the sauce. Anything else (noodles dropping, a utensil in
+    // hand, rice or jello landing, ...) lets them move, and they keep
+    // settling for REST.settle seconds after it stops
+    let stirred = Infinity; // seconds since something that can move a noodle
+    // where the noodles are, read back from the GPU after they move (a few
+    // times a second at most, and once more when they stop), so food put down
+    // later (jello) can land on top of them
+    let moved = false, reading = false, sinceRead = 0;
+    noodles.cpu = null;
     game.onFrame((dt) => {
         frameDt = dt;
+        sinceRead += dt;
+        if (moved && !reading && sinceRead > 0.2) {
+            moved = false; reading = true; sinceRead = 0;
+            noodles.read(renderer).then((pos) => {
+                noodles.cpu = noodles.active ? { pos, radius: noodles.u.radius.value + noodles.u.clearance.value } : null;
+            }).finally(() => { reading = false; });
+        }
+        const paintOnly = hand.kind === 'food' && (hand.id === 'sauce' || hand.id === 'peas');
+        const others = rest.busy.some((fn) => fn());
+        stirred = (noodles.busy || hand.kind === 'utensil' || others || (pointer.down && !paintOnly)) ? 0 : stirred + dt;
         // a new plate clears the noodles (like the peas)
         if (game.plate !== lastPlate) {
             lastPlate = game.plate;
             noodles.reset(renderer);
+            noodles.cpu = null;
+            noodles.u.rimR.value = game.plate?.noodleRim ?? 0; // (a bowl keeps them in)
         }
         // holding the mouse down with noodles in hand drops them
         const canPlay = flow.state === 'utensil' || flow.state === 'play';
         if (canPlay && pointer.down && pointer.hit && hand.kind === 'food' && hand.id === 'noodles') {
             dropTimer -= dt;
             if (dropTimer <= 0) {
-                const p = pointer.hit.point;
-                noodles.spawn(p.x, p.y, p.z);
+                const p = bowlDrop(game.plate, pointer.hit.point);
+                if (p) noodles.spawn(p.x, p.y, p.z); // (a bowl: none if the mouse is outside its rim)
                 dropTimer = 1 / NOODLES.dropRate;
             }
         } else {
@@ -947,7 +1254,9 @@ function addNoodles(game, rest, guard) {
     rest.afterTilt(() => {
         noodles.u.calm.value = rest.calm;
         if (rest.asleep) return; // resting: costs nothing
-        noodles.step(renderer, Math.round(NOODLES.substeps), frameDt);
+        const frozen = stirred > REST.settle;
+        noodles.step(renderer, Math.round(NOODLES.substeps), frameDt, frozen);
+        if (!frozen) moved = true;
     });
 
     // sliders: kitchen tab -> "noodles" (all live)
@@ -973,6 +1282,7 @@ function addNoodles(game, rest, guard) {
     f.addBinding(NOODLES, 'shade', { label: 'shade under others', min: 0, max: 2 });
     f.addBinding(NOODLES, 'fill', { label: 'soft fill light', min: 0, max: 0.5 });
     f.addBinding(NOODLES, 'tint', { label: 'sauce tint', min: 0, max: 1 });
+    f.addBinding(NOODLES, 'sauceRough', { label: 'sauce shine (1 = none)', min: 0.2, max: 1 });
     f.addBinding(NOODLES, 'selfShadow', { label: 'shadows on each other' });
     f.on('change', () => noodles.apply(NOODLES));
     f.addButton({ title: 'clear noodles' }).on('click', () => noodles.reset(renderer));
@@ -1028,6 +1338,11 @@ function addAnchovies(game, rest, guard, rice, fence) {
     f.addBinding(ANCHOVY, 'flesh', { label: 'cut inside colour' });
     f.addBinding(ANCHOVY, 'scales', { label: 'scale pattern', min: 0, max: 1 });
     f.addBinding(ANCHOVY, 'scaleSize', { label: 'scale size', min: 0.3, max: 3 });
+    f.addBinding(ANCHOVY, 'photoMetal', { label: 'skin metal (0 = photo colours)', min: 0, max: 1 });
+    f.addBinding(ANCHOVY, 'photoShine', { label: 'skin roughness', min: 0.05, max: 1 });
+    f.addBinding(ANCHOVY, 'gloss', { label: 'skin gloss coat', min: 0, max: 1 });
+    f.addBinding(ANCHOVY, 'face', { label: 'face photo strength', min: 0, max: 1 });
+    f.addBinding(ANCHOVY, 'faceBlend', { label: 'face blend', options: { normal: 'source-over', overlay: 'overlay', 'soft light': 'soft-light', 'hard light': 'hard-light', multiply: 'multiply', screen: 'screen', luminosity: 'luminosity', colour: 'color' } });
     f.addBlade({ view: 'separator' });
     f.addBinding(ANCHOVY, 'minCut', { label: 'shortest cut piece', min: 0.05, max: 0.4 });
     f.addBinding(ANCHOVY, 'reach', { label: 'fork reach', min: 0, max: 0.1 });
@@ -1038,7 +1353,9 @@ function addAnchovies(game, rest, guard, rice, fence) {
     f.addBinding(ANCHOVY, 'friction', { min: 0, max: 2 });
     f.addBinding(ANCHOVY, 'maxSpeed', { label: 'top slide speed', min: 0.05, max: 1.5 });
     f.addBinding(ANCHOVY, 'rim', { label: 'rim holds them', min: 0, max: 3 });
+    f.addBinding(ANCHOVY, 'droop', { label: 'hangs over edges', min: 0.1, max: 2 }).on('change', () => { fish.dirty = true; });
     f.on('change', () => fish.apply());
+    game.onFrame?.(() => fish.photoSkin.draw()); // (the food textures' anchovy zoom: redraws only when it changes)
     f.addButton({ title: 'clear anchovies' }).on('click', () => fish.reset());
     const copy = f.addButton({ title: 'copy anchovy settings' });
     copy.on('click', () => copySettings(copy, 'ANCHOVY', ANCHOVY, 'anchovy.js'));
@@ -1058,13 +1375,29 @@ function addSauceOnFood(game, rice, foods) {
         const R = rice.u.plateR.value;
         return [(u * 2 - 1) * R, -(v * 2 - 1) * R, r * 2 * R];
     };
+    // is there food at this spot of the sauce layer (rice, a jello, a fish,
+    // an onion)? Sauce painted there lands on the food, not on the plate
+    // under it (so it can't mix with the sauce down there, or show through
+    // a see-through jello, or be found under the food when it's moved)
+    const [anchovies, onions] = [foods[1], foods[2]];
+    const CELL = (MAP_HALF * 2) / (MAP_N - 1);
+    sauce.onFood = (u, v) => {
+        const [x, z] = toPlate(u, v, 0);
+        const gx = Math.round((x + MAP_HALF) / CELL), gz = Math.round((z + MAP_HALF) / CELL);
+        if (gx < 0 || gz < 0 || gx >= MAP_N || gz >= MAP_N) return false;
+        const i = gz * MAP_N + gx;
+        return rice.cover[i] > 0 || rice.h[i] + rice.raised(i) > 0.003
+            || anchovies?.tops?.[i] > 0 || onions?.tops?.[i] > 0;
+    };
     const paint = sauce.onPaint;
     sauce.onPaint = (u, v, r, color) => {
         paint?.(u, v, r, color);
         if (!color) return;
         colour.set(color);
+        // pesto (with the oily brush on): drawn as oil + bits on the food too
+        const pesto = PESTO.on && color === game.params.sauce.colors.pesto ? 1 : 0;
         const [x, z, rr] = toPlate(u, v, r);
-        for (const f of foods) f?.sauceAt(x, z, rr, colour);
+        for (const f of foods) f?.sauceAt(x, z, rr, colour, false, pesto);
     };
     const wipe = sauce.onWipe;
     sauce.onWipe = (u, v, r) => {
@@ -1148,7 +1481,7 @@ function addFlatUtensils(game) {
     game.onFrame(() => flat.update()); // (only redraws when the look changes)
     const f = game.pane.kitchen.addFolder({ title: 'flat utensils', expanded: false });
     f.addBinding(FLAT_UTENSILS, 'on', { label: 'flat (no live shading)' });
-    f.addBinding(FLAT_UTENSILS, 'shadow', { label: 'shadow darkness', min: 0, max: 0.8 });
+    f.addBinding(FLAT_UTENSILS, 'shadow', { label: 'shadow darkness', min: 0, max: 1 });
     f.addBinding(FLAT_UTENSILS, 'shadowX', { label: 'shadow x', min: -0.15, max: 0.15 });
     f.addBinding(FLAT_UTENSILS, 'shadowZ', { label: 'shadow z', min: -0.15, max: 0.15 });
     f.addBinding(FLAT_UTENSILS, 'blur', { label: 'shadow softness', min: 0, max: 30, step: 1 });

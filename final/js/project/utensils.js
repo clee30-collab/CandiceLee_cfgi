@@ -18,7 +18,8 @@
 // only while it's moving. Nothing at all while you just move the cursor.
 // ------------------------------------------------------------------
 import * as THREE from 'three/webgpu';
-import { buildKnife, restyleCutlery, cutlerySteel } from './cutlery.js';
+import { buildKnife, restyleCutlery, cutlerySteel, CUTLERY } from './cutlery.js';
+import { metalKey } from './metaltex.js';
 import { Fn, If, instancedArray, instanceIndex, uniform, vec4 } from 'three/tsl';
 import { drawUtensil } from '../cards.js';
 import { MAP_N, MAP_HALF } from '../peas.js';
@@ -26,7 +27,7 @@ import { MAP_N, MAP_HALF } from '../peas.js';
 export const UTENSIL = {
     size: 230,         // cursor picture, px along its longest side
     tilt: 22,          // degrees the cursor picture leans (0 = straight up)
-    shadow: 0.35,      // cursor drop shadow
+    shadow: 0.8,       // cursor drop shadow (was 0.35: too faint)
     lift: 0.14,        // how high held food floats above where you point
     forkReach: 0.1,   // how close the fork has to be to pick something up
     spoonRadius: 0.13, // how much the spoon scoops
@@ -35,6 +36,10 @@ export const UTENSIL = {
     knifeWidth: 1.5,   // px
     knifeX: 1.43,      // where the knife lies on the table (between the fork and spoon)
     knifeZ: 0.4,       // ...and how far down (its end in line with theirs, near the bottom)
+    // the trash: holding food in the fork or spoon, click the very edge of
+    // the window and it's sucked off the screen that way (gone for good)
+    trashEdge: 0.035,  // how wide the edge zone is (part of the window's smaller side; never under 20 px)
+    trashTime: 0.5,    // seconds it takes to fly off
 };
 
 export class Utensils {
@@ -62,6 +67,16 @@ export class Utensils {
                 peas.vel.element(instanceIndex).assign(vec4(0));
             });
         })().compute(peas.count);
+
+        // the trash: held peas are gone (alive = 0)
+        this.peaTrash = Fn(() => {
+            If(this.peaHold.element(instanceIndex).w.greaterThan(0.5), () => {
+                peas.pos.element(instanceIndex).assign(vec4(0));
+                peas.vel.element(instanceIndex).assign(vec4(0));
+                this.peaHold.element(instanceIndex).assign(vec4(0));
+            });
+        })().compute(peas.count);
+        this.trash = null; // flying off: { t0, from, to }
 
         this.buildCursor();
         this.addKnife();
@@ -109,7 +124,7 @@ export class Utensils {
 
     async sprite(type) {
         const paper = this.game.plate?.type === 'paper';
-        const key = `${type}-${paper}-${UTENSIL.size}-${UTENSIL.tilt}`;
+        const key = `${type}-${paper}-${UTENSIL.size}-${UTENSIL.tilt}-${CUTLERY.color}-${CUTLERY.bright}-${CUTLERY.roughness}-${metalKey()}`;
         if (!this.sprites[key]) {
             this.sprites[key] = renderSprite(this.game, type).catch((err) => {
                 // couldn't render the model: use the flat drawing instead
@@ -165,14 +180,38 @@ export class Utensils {
             this.lastCut = null;
             return;
         }
-        if (this.pending) return;
-        if (this.state) { this.release(); return; }
-        // only food ON the plate can be picked up (spilled food on the
-        // table stays where it is)
-        if (!hit || hit.object !== this.game.plate?.decal) return;
+        if (this.pending || this.trash) return;
+        if (this.state) {
+            // at the very edge of the window: thrown away; anywhere else: put down
+            if (e && this.atEdge(e)) this.throwAway(e);
+            else this.release();
+            return;
+        }
+        // food on the plate or on the table can be picked up
+        if (!hit) return;
+        const onTable = hit.object !== this.game.plate?.decal;
+        // a jello on the table: the fork or spoon lifts the whole piece
+        if ((tool === 'fork' || tool === 'spoon') && this.jellos && onTable) {
+            const got = this.jellos.grabTable(hit.point);
+            if (got) {
+                this.updateHoldAt();
+                this.jellos.hold(got, this.holdAt.value);
+                this.state = { tool, jello: got };
+                return;
+            }
+        }
+        // a rice mound on the table: the spoon takes it all
+        if (tool === 'spoon' && this.rice && onTable) {
+            const vol = this.rice.takeFromTable(hit.point, UTENSIL.spoonRadius);
+            if (vol) {
+                this.updateHoldAt();
+                this.state = { tool, rice: vol };
+                return;
+            }
+        }
         // jello first: the fork lifts any piece it clicks, the
         // spoon scoops some out
-        if ((tool === 'fork' || tool === 'spoon') && this.jellos) {
+        if ((tool === 'fork' || tool === 'spoon') && this.jellos && !onTable) {
             const got = this.jellos.grab(hit.point, tool, UTENSIL.spoonRadius);
             if (got === 'poked') return;
             if (got) {
@@ -250,10 +289,7 @@ export class Utensils {
                 if (rice) this.rice.place(hit.point, rice, UTENSIL.spoonRadius);
                 return;
             }
-            // anything lying off the plate is left alone
-            const offPlate = (arr, i) => !this.onPlate(arr[i * 4], arr[i * 4 + 1], arr[i * 4 + 2]);
-            const hide = (arr) => { if (arr) for (let i = 0; i < arr.length / 4; i++) if (offPlate(arr, i)) arr[i * 4 + 3] = 0; };
-            hide(pp); hide(np);
+            // (peas and noodles on the table can be picked up too)
             const peaHold = new Float32Array(peas.count * 4);
             const noodleHold = np ? new Float32Array(np.length) : null;
             let gotPeas = 0, gotNoodles = 0;
@@ -337,8 +373,79 @@ export class Utensils {
         this.peaHold.value.needsUpdate = true;
     }
 
+    // rice put down off the plate: a mound on the table, moved straight
+    // away from the plate just far enough that none of it is over the plate
+    riceToTable(at, volume) {
+        const a = Math.cbrt((3 * volume) / (2 * Math.PI * 0.35)) + 0.02;
+        const c = this.game.plate?.tilt ? new THREE.Vector3().setFromMatrixPosition(this.game.plate.tilt.matrixWorld) : new THREE.Vector3();
+        let ox = at.x - c.x, oz = at.z - c.z;
+        const ol = Math.hypot(ox, oz) || 1; ox /= ol; oz /= ol;
+        const over = (X, Z) => {
+            for (let k = 0; k <= 8; k++) {
+                const r = k === 8 ? 0 : a, t = (k / 8) * Math.PI * 2;
+                if (this.onPlate(X + Math.cos(t) * r, 0.02, Z + Math.sin(t) * r)) return true;
+            }
+            return false;
+        };
+        let s = 0;
+        while (s < 3 && over(at.x + ox * s, at.z + oz * s)) s += 0.01;
+        this.rice.toTable(at.x + ox * s, at.z + oz * s, volume);
+    }
+
+    // ---- the trash ----
+    // which edge of the window a click is at (null: not at one)
+    atEdge(e) {
+        const W = innerWidth, H = innerHeight;
+        const m = Math.max(20, Math.min(W, H) * UTENSIL.trashEdge);
+        const d = [[e.clientX, -1, 0], [W - e.clientX, 1, 0], [e.clientY, 0, -1], [H - e.clientY, 0, 1]];
+        let best = null;
+        for (const [dist, dx, dy] of d) if (dist <= m && (!best || dist < best[0])) best = [dist, dx, dy];
+        return best && { dx: best[1], dy: best[2] };
+    }
+    // start the food flying off past that edge, like a vacuum: slow at
+    // first, then faster and faster, out of the window
+    throwAway(e) {
+        const edge = this.atEdge(e);
+        const { camera, renderer } = this.game;
+        const from = this.holdAt.value.clone();
+        // a point well past the edge, at the held food's height
+        const rect = renderer.domElement.getBoundingClientRect();
+        const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1, ny = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        const ndc = new THREE.Vector2(edge.dx ? edge.dx * 2.2 : nx, edge.dy ? -edge.dy * 2.2 : ny);
+        this.ray.setFromCamera(ndc, camera);
+        const r = this.ray.ray;
+        const t = Math.abs(r.direction.y) > 1e-4 ? (from.y - r.origin.y) / r.direction.y : 3;
+        const to = r.origin.clone().addScaledVector(r.direction, Math.max(t, 0.1));
+        this.trash = { t0: performance.now(), from, to };
+    }
+    // every frame while it flies; once it's out of sight, it's gone
+    flyTrash() {
+        const tr = this.trash, s = this.state;
+        const k = Math.min(1, (performance.now() - tr.t0) / 1000 / UTENSIL.trashTime);
+        const e = k * k * k; // (ease in: sucked away faster and faster)
+        const at = tr.from.clone().lerp(tr.to, e);
+        at.y += Math.sin(k * Math.PI) * 0.05; // (a little lift as it goes)
+        this.holdAt.value.copy(at);
+        this.noodles.u.holdAt.value.copy(at);
+        if (k < 1 && s) return false;
+        this.trash = null;
+        if (!s) return true;
+        const { renderer } = this.game;
+        if (s.peas) { renderer.compute(this.peaTrash); this.peaHold.value.array.fill(0); }
+        if (s.noodles) this.noodles.trashHeld(renderer);
+        if (s.jello) this.jellos.removePiece(s.jello);
+        if (s.anchovy) this.anchovies.removePiece(s.anchovy);
+        if (s.onion) this.onions.removePiece(s.onion);
+        if (s.onions) for (const p of s.onions) this.onions.removePiece(p);
+        if (s.rice) this.rice.hideBall(); // (already dug out of the plate: just not put back)
+        this.holdY = undefined;
+        this.state = null;
+        return true;
+    }
+
     // let go: everything falls from where it is
     release() {
+        this.holdY = undefined; // (the next thing picked up starts at its own height)
         const s = this.state;
         if (!s) return;
         if (s.peas) this.uploadPeas(new Float32Array(this.game.peas.count * 4));
@@ -348,9 +455,11 @@ export class Utensils {
         if (s.onion) this.onions.drop(s.onion, this.game.pointer.hit?.point ?? null);
         if (s.onions) this.onions.dropArea(s.onions, this.game.pointer.hit?.point ?? null);
         if (s.rice) {
-            // the spoonful goes back down as a mound, under the spoon
+            // the spoonful goes back down as a mound, under the spoon: on the
+            // plate, or (put down off it) on the table, nudged clear of the rim
             const at = this.game.pointer.hit?.point ?? this.holdAt.value;
-            this.rice.place(at, s.rice, UTENSIL.spoonRadius);
+            if (this.onPlate(at.x, at.y, at.z)) this.rice.place(at, s.rice, UTENSIL.spoonRadius);
+            else this.riceToTable(at, s.rice);
             this.rice.hideBall();
         }
         this.state = null;
@@ -394,7 +503,22 @@ export class Utensils {
         if (!hit) return;
         const cam = camera.getWorldPosition(new THREE.Vector3());
         const p = hit.point;
-        const y = p.y + UTENSIL.lift;
+        // float over the food under the cursor too (a jello, a stack of
+        // them), not just the plate: held food carried across a tall jello
+        // would otherwise be stuck inside it and jitter. The height eases
+        // (up quickly, down gently), so crossing an edge doesn't jump
+        let want = p.y + UTENSIL.lift;
+        const g = this.guard;
+        if (g?.plateGrid && this.game.plate) {
+            const L = p.clone().applyMatrix4(g.toLocal.value);
+            const top = g.topAt(L.x, L.z, 0.12);
+            if (top > L.y + 0.005) want = Math.max(want, L.set(L.x, top, L.z).applyMatrix4(g.toWorld.value).y + UTENSIL.lift * 0.6);
+        }
+        const now = performance.now(), dt = Math.min((now - (this.holdT ?? now)) / 1000, 0.05);
+        this.holdT = now;
+        if (this.holdY === undefined || dt === 0) this.holdY = want;
+        this.holdY += (want - this.holdY) * (1 - Math.exp(-(want > this.holdY ? 25 : 8) * dt));
+        const y = this.holdY;
         const s = (y - cam.y) / (p.y - cam.y || 1e-6);
         const at = cam.clone().lerp(p, s);
         this.holdAt.value.copy(at);
@@ -408,11 +532,15 @@ export class Utensils {
         const { hand, pointer, renderer } = game;
         const tool = hand.kind === 'utensil' ? hand.id : null;
 
-        // put the utensil down (or swapped it): drop what it held
-        if (this.state && tool !== this.state.tool) this.release();
+        // put the utensil down (or swapped it): drop what it held (or, if
+        // it's flying into the trash, finish throwing it away)
+        if (this.state && tool !== this.state.tool) {
+            if (this.trash) { this.trash.t0 = -1e9; this.flyTrash(); } else this.release();
+        }
 
+        if (this.trash) this.flyTrash();
         if (this.state) {
-            this.updateHoldAt();
+            if (!this.trash) this.updateHoldAt();
             if (this.state.peas) renderer.compute(this.peaPass);
             if (this.state.rice) this.rice.showBall(this.state.rice, this.holdAt.value);
             if (this.state.jello) this.jellos.hold(this.state.jello, this.holdAt.value);
@@ -450,7 +578,7 @@ export class Utensils {
         const { game } = this;
         const show = tool && this.mouse.over && game.flow.state !== 'served';
         if (!show) { quad.visible = false; this.cursorFor = null; return; }
-        const key = `${tool}-${game.plate?.type === 'paper'}-${UTENSIL.size}-${UTENSIL.tilt}-${UTENSIL.shadow}`;
+        const key = `${tool}-${game.plate?.type === 'paper'}-${UTENSIL.size}-${UTENSIL.tilt}-${UTENSIL.shadow}-${CUTLERY.color}-${CUTLERY.bright}-${CUTLERY.roughness}-${metalKey()}`;
         if (this.cursorFor !== key) {
             this.cursorFor = key;
             quad.visible = false;
@@ -526,7 +654,7 @@ function withShadow(sp) {
     const c = document.createElement('canvas');
     c.width = sp.w + pad; c.height = sp.h + pad;
     const ctx = c.getContext('2d');
-    ctx.filter = `drop-shadow(10px 14px 8px rgba(0,0,0,${UTENSIL.shadow}))`;
+    ctx.filter = `drop-shadow(4px 6px 8px rgba(0,0,0,${UTENSIL.shadow}))`;
     ctx.drawImage(sp.canvas, 0, 0, sp.w, sp.h);
     sp.fullW = c.width; sp.fullH = c.height;
     return c;

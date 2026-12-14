@@ -32,7 +32,10 @@ export class PeaGuard {
             const s = this.shown.element(instanceIndex);
             s.assign(p);
             If(p.w.greaterThan(0.5), () => {
-                const safe = guard.keepOut(p.xyz, sizeOf(instanceIndex).add(u.gap));
+                // (plate + rice only: next to a jello the pea would otherwise be
+                // drawn flickering on top of it. js/project/peafence.js keeps
+                // peas away from the jello instead)
+                const safe = guard.keepOutLow(p.xyz, sizeOf(instanceIndex).add(u.gap));
                 s.assign(vec4(safe.xyz, p.w));
             });
         })().compute(peas.count);

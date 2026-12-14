@@ -18,6 +18,7 @@
 // Every number is a slider in the panel (kitchen tab -> "steel platter").
 // ------------------------------------------------------------------
 import * as THREE from 'three/webgpu';
+import { metalTexture } from './metaltex.js';
 
 export const PLATTER = {
     length: 2.374,
@@ -32,10 +33,19 @@ export const PLATTER = {
     lipHeight: 0.014,
     lipInset: 0.022,
     lobeDent: 0.01,
-    color: "#c6c9cd",
-    roughness: 0.337,
-    brushed: 0.554,
+    color: "#f0f6fc",   // (the utensils' worn aluminium: #b9bdc2 x their brightness 1.3; was #c6c9cd)
+    roughness: 0.5,     // (matte like the utensils; was 0.337)
 };
+
+// ---- the metal photo (js/project/metaltex.js) ----
+// uv1: across the oval (its width) 0..1, along it (its length) 0..1: the
+// photo is taller than wide, like the oval turned lengthwise, so it fits
+// once with little cropped
+function metalUV(pos, sh) {
+    const uv = [];
+    for (let i = 0; i < pos.length; i += 3) uv.push(pos[i + 2] / (2 * sh.b) + 0.5, pos[i] / (2 * sh.a) + 0.5);
+    return new THREE.Float32BufferAttribute(uv, 2);
+}
 
 // ---- the shape maths ----
 // a point (x, z) in "oval angle" terms: theta = where around the oval,
@@ -121,6 +131,7 @@ export function buildPlatter(sauce, p = PLATTER) {
     const top = new THREE.BufferGeometry();
     top.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     top.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    top.setAttribute('uv1', metalUV(pos, sh)); // (the worn metal: once over the whole oval)
     top.setIndex(index);
     top.computeVertexNormals();
     top.computeBoundingSphere();
@@ -148,13 +159,15 @@ export function buildPlatter(sauce, p = PLATTER) {
     }
     const under = new THREE.BufferGeometry();
     under.setAttribute('position', new THREE.Float32BufferAttribute(side, 3));
+    under.setAttribute('uv1', metalUV(side, sh));
     under.setIndex(sideIndex);
     under.computeVertexNormals();
 
-    // satin stainless steel
+    // shiny steel with the metal photo on it, once (nothing else)
+    const photo = metalTexture(sh.b / sh.a);
+    photo.channel = 1;
     const steel = new THREE.MeshPhysicalMaterial({
-        color: p.color, metalness: 1, roughness: p.roughness, side: THREE.DoubleSide,
-        anisotropy: p.brushed, // brushed metal: highlights stretch one way
+        color: p.color, metalness: 1, roughness: p.roughness, side: THREE.DoubleSide, map: photo,
     });
     const body = new THREE.Group();
     for (const g of [top, under]) {
@@ -210,8 +223,16 @@ export function buildPlatter(sauce, p = PLATTER) {
         radius: sh.a,                    // half the length
         extent: { x: sh.a, z: sh.b },    // half-length and half-width (for framing the view)
         surface2D: (x, z) => sh.heightAt(x, z), // the true 2D surface, for the pea physics
+        // rice stays inside the rim (js/project/rice.js): an oval just inside
+        // the scalloped edge's deepest notch, no higher than the rim's lip
+        // rice stays inside the rim (js/project/rice.js): the scalloped
+        // outline, a little in from the edge, no higher than the rim's lip
+        riceRim: {
+            a: sh.a - 0.02, b: sh.b - 0.02, y: p.rimHeight + p.lipHeight - 0.005,
+            scallops: p.scallops, depth: p.scallopDepth, sharp: p.scallopSharpness,
+        },
         dispose() {
-            top.dispose(); under.dispose(); steel.dispose();
+            top.dispose(); under.dispose(); steel.dispose(); photo.dispose();
             decalGeo.dispose(); decalMat.dispose();
             contactGeo.dispose(); contactMat.dispose();
         },

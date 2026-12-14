@@ -25,7 +25,7 @@ import { Fn, If, instanceIndex, uniform, vec2, vec4, float, length, clamp, max, 
 import { WIPE } from './foodsauce.js';
 
 export const NAPKIN = {
-    width: 0.95,       // part of the fork + knife + spoon's width together (1 = just as wide)
+    width: 0.76,       // part of the fork + knife + spoon's width together (1 = just as wide)
     gap: 0.06,         // space between the utensils' top ends and the napkin
     contrast: 3,       // how strongly the paper's texture shows (1 = the photo as it is)
     tone: 222,         // the napkin's overall grey after that (0..255, 255 = white)
@@ -110,12 +110,19 @@ export class Napkin {
         game.addUtensil('napkin', card, this.rest);
     }
 
-    // above the fork, knife and spoon, as wide as they are together (at most)
+    // above the fork, knife and spoon (narrower than the three together),
+    // its left edge in line with the fork's
     place() {
         const { cards } = this.game;
         const box = new THREE.Box3();
         for (const t of ['fork', 'knife', 'spoon']) if (cards[t]) box.expandByObject(cards[t]);
         if (box.isEmpty()) return;
+        // (its left edge lines up with the fork's)
+        // (the fork's real shape: not its flat picture, which has a margin)
+        const fork = new THREE.Box3();
+        cards.fork?.updateMatrixWorld(true);
+        cards.fork?.traverse((o) => { if (o.isMesh && !o.userData.flat) fork.expandByObject(o); });
+        if (fork.isEmpty()) fork.copy(box);
         const S = (box.max.x - box.min.x) * NAPKIN.width;
         this.size = S;
         this.mesh.scale.set(S, 1, S);
@@ -124,7 +131,7 @@ export class Napkin {
         this.shadow.position.set(0.012, -0.002, 0.016);
         // (main.js adds its own shift for longer plates to every utensil's spot)
         const shift = this.game.plateExtent.x - 1;
-        this.rest.pos.set((box.min.x + box.max.x) / 2 - shift, 0.003, box.min.z - NAPKIN.gap - S / 2);
+        this.rest.pos.set(fork.min.x + S / 2 - shift, 0.003, box.min.z - NAPKIN.gap - S / 2);
     }
 
     // stretch the photo's light and dark around its own average (the

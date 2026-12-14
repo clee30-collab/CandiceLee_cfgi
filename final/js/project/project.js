@@ -1155,6 +1155,7 @@ async function hideLoading() {
 // table, a noodle hanging over the rim) is cut away.
 // (Replaces the mini game's "served" screen in the project only.)
 const SERVE_SIZE = 2048; // px along the picture's longer side
+const SERVE_FILTER = true; // the saved picture gets the game's photo filter (false = plain)
 function addServe(game) {
     const btn = document.getElementById('serve');
     if (!btn) return;
@@ -1216,7 +1217,19 @@ async function savePlatePicture(game) {
         const foodMeshes = [game.peas?.mesh, game.noodles?.mesh].filter(Boolean);
         for (const [o] of seen) o.visible = o.visible && (under(o, plate.group) || foodMeshes.includes(o));
         scene.background = new THREE.Color(60, 60, 60); // (bright enough to stay pure white after tone mapping)
-        renderer.render(scene, cam);
+        // with the game's photo filter (js/look.js), seen from the serve camera
+        const look = game.look, scenePass = look?.scenePass;
+        if (SERVE_FILTER && scenePass && look.settings.enabled) {
+            // (the filter's scene pass draws once per game frame, and the game
+            // is paused here: step the frame count on, so it draws again)
+            const was = scenePass.camera;
+            scenePass.camera = cam;
+            const frame = renderer._nodes?.nodeFrame;
+            if (frame) frame.frameId++;
+            try { look.render(renderer, scene, cam); } finally { scenePass.camera = was; }
+        } else {
+            renderer.render(scene, cam);
+        }
         pic = await grab();
         // 2. the plate alone, flat white on black: where the plate is
         for (const [o, v] of seen) o.visible = v && under(o, plate.body);

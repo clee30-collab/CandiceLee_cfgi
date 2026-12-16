@@ -722,7 +722,7 @@ export class Jellos {
     // (order: a piece's own; it also lies on rice put on food before it)
     floorAt(x, z, order = 0) {
         const i = this.gridIndex(x, z);
-        return i < 0 ? 0 : this.guard.plateGrid[i] + this.rice.h[i] + (order ? this.rice.raisedBefore(i, order) : 0);
+        return i < 0 ? 0 : this.guard.plateGrid[i] + this.rice.hBefore(i, order) + (order ? this.rice.raisedBefore(i, order) : 0);
     }
     // the top of the noodles under a piece (plate frame), or -Infinity.
     // `noodles` (set by js/project/project.js) gives their last read-back

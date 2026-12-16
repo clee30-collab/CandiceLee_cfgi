@@ -590,7 +590,8 @@ export class Anchovies {
         if (i < 0) return 0;
         const jello = order && this.jellos ? this.jellos.topBefore(x, z, order) : 0;
         const rice = order ? this.rice.raisedBefore(i, order) : 0; // (rice put on food before it)
-        return this.guard.plateGrid[i] + this.rice.h[i] + Math.max(jello, rice);
+        // (only the rice put down before it: rice put down later covers it)
+        return this.guard.plateGrid[i] + this.rice.hBefore(i, order) + Math.max(jello, rice);
     }
     onPlate(x, z) {
         const i = this.gridIndex(x, z);

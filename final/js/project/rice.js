@@ -125,6 +125,10 @@ export class Rice {
         this.game = game;
         this.guard = guard;
         this.h = new Float32Array(N * N);      // rice height at each grid point
+        // which scoop each grid point's rice came from, oldest first:
+        // [order, height, order, height, ...] (see hBefore). Spooning or
+        // cutting rice takes it off the top, so the newest goes first
+        this.scoops = new Map();
         // 1 where the rice was put down AFTER the sauce there (so the sauce
         // under it doesn't show); painting sauce on top sets it back to 0
         this.clean = new Float32Array(N * N); // (no longer used: see `sauce`)
@@ -336,6 +340,7 @@ export class Rice {
         this.u.rimAB.value.set(this.rim ? this.rim.a : 99, this.rim ? this.rim.b : 99);
         this.u.rimLobes.value.set(this.rim?.scallops ?? 0, this.rim?.depth ?? 0, this.rim?.sharp ?? 1);
         this.h.fill(0);
+        this.scoops.clear();
         this.others.fill(0);
         this.lift.fill(0); this.up.fill(0); this.upOrder.fill(0);
         this.clean.fill(0);
@@ -505,6 +510,36 @@ export class Rice {
         L.mask.value.needsUpdate = true;
     }
 
+    // how much of the rice at a grid point was put down before `order`
+    // (food put down then lies on that, and later rice covers it). No
+    // order: all of it
+    hBefore(i, order) {
+        const h = this.h[i];
+        if (!order) return h;
+        const L = this.scoops.get(i);
+        if (!L) return h;
+        let sum = 0;
+        for (let k = 0; k < L.length; k += 2) if (L[k] < order) sum += L[k + 1];
+        return Math.min(h, sum);
+    }
+    // keep a grid point's scoop list in step with its rice height (rice
+    // taken off since comes off the newest scoops first)
+    syncLayers(i) {
+        const h = this.h[i];
+        let L = this.scoops.get(i);
+        if (!L) { if (h > 0) this.scoops.set(i, [0, h]); return; }
+        let sum = 0;
+        for (let k = 1; k < L.length; k += 2) sum += L[k];
+        let extra = sum - h;
+        while (extra > 1e-6 && L.length) {
+            const take = Math.min(extra, L[L.length - 1]);
+            L[L.length - 1] -= take; extra -= take;
+            if (L[L.length - 1] <= 1e-6) L.length -= 2;
+        }
+        if (extra < -1e-6) L.unshift(0, -extra); // (rice from somewhere else: the oldest)
+        if (!L.length) this.scoops.delete(i);
+    }
+
     // the rice on top of food at a grid point (with the food under it), 0 if none
     raised(i) { return this.up[i] > 0.0005 ? this.lift[i] + this.up[i] : 0; }
     // the same, but only if it was put down before `order` (what lies on it)
@@ -618,7 +653,7 @@ export class Rice {
         // the part that lands on a jello is painted onto that jello
         const onJello = this.topping?.addRice(spot.x, spot.z, reach, domeAt) ?? false;
         // the part that lands on other food lies on top of it (a second layer)
-        nextOrder(); // (keeps the order of what's put down)
+        const order = nextOrder(); // (keeps the order of what's put down)
         this.each(spot, reach, (i) => {
             const x = (i % N) * CELL - HALF, z = Math.floor(i / N) * CELL - HALF;
             if (onJello && this.topping.covers(x, z)) { if (domeAt(x, z) > 0) this.sauce[i * 4 + 3] = 0; return; }
@@ -634,7 +669,15 @@ export class Rice {
             // separate layer over food, beside rice on the plate, met it in
             // sharp shelves, and the food under it kept getting pushed up)
             if (this.up[i] > 0.0005) { this.up[i] = 0; this.lift[i] = 0; this.upOrder[i] = 0; }
+            this.syncLayers(i);
+            const old = this.h[i];
             this.h[i] = Math.max(0, smin(T, this.rimCap(i), 0.03)); // (eased in under the rim's limit, no sharp edge)
+            // remember this scoop's share: food put down before it stays under it
+            if (this.h[i] > old) {
+                const L = this.scoops.get(i) ?? [];
+                L.push(order, this.h[i] - old);
+                this.scoops.set(i, L);
+            } else this.syncLayers(i);
         });
         if (onJello) this.topping.shareHeights(); else this.upload();
     }

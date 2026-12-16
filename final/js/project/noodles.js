@@ -335,16 +335,31 @@ export class Noodles {
         // ---- pass 2: each noodle keeps its length and its bend limit ----
         const chainPass = Fn(() => {
             const base = int(instanceIndex).mul(PTS);
-            If(this.pos.element(base).w.greaterThan(0.5), () => {
-                // a wiped point (napkin) takes the whole noodle with it
-                const dead = float(0).toVar();
+            // a thrown-away or wiped point (trash, napkin) takes its whole
+            // PIECE with it: the points joined to it, up to the cuts on either
+            // side. Pieces cut off the same noodle are separate food: they
+            // stay. (The links of a removed piece are cut too, so nothing
+            // pulls its points back to life)
+            const any = float(0).toVar();
+            Loop({ start: int(0), end: int(PTS), type: 'int' }, ({ i }) => {
+                If(this.pos.element(base.add(i)).w.greaterThan(0.5), () => { any.assign(1); });
+            });
+            If(any.greaterThan(0.5), () => {
+                const start = int(0).toVar(), dead = float(0).toVar(), left = float(0).toVar();
                 Loop({ start: int(0), end: int(PTS), type: 'int' }, ({ i }) => {
                     If(this.pos.element(base.add(i)).w.lessThan(0.5), () => { dead.assign(1); });
-                });
-                If(dead.greaterThan(0.5), () => {
-                    Loop({ start: int(0), end: int(PTS), type: 'int' }, ({ i }) => {
-                        this.pos.element(base.add(i)).assign(vec4(0));
+                    If(i.equal(PTS - 1).or(linked(base.add(i)).not()), () => {
+                        If(dead.greaterThan(0.5), () => {
+                            Loop({ start: start, end: i.add(1), type: 'int', name: 'j' }, ({ j }) => {
+                                this.pos.element(base.add(j)).assign(vec4(0));
+                                this.link.element(base.add(j)).assign(0);
+                            });
+                        }).Else(() => { left.assign(1); });
+                        start.assign(i.add(1));
+                        dead.assign(0);
                     });
+                });
+                If(left.lessThan(0.5), () => {
                     this.box.element(int(instanceIndex).mul(2)).assign(vec4(1e5));
                     this.box.element(int(instanceIndex).mul(2).add(1)).assign(vec4(-1e5));
                 }).Else(() => {
@@ -394,8 +409,10 @@ export class Noodles {
                     const lo = vec3(1e5).toVar(), hi = vec3(-1e5).toVar();
                     const anyHeld = float(0).toVar();
                     Loop({ start: int(0), end: int(PTS), type: 'int' }, ({ i }) => {
-                        const A = this.pos.element(base.add(i)).xyz;
-                        lo.assign(min(lo, A)); hi.assign(max(hi, A));
+                        const P = this.pos.element(base.add(i));
+                        If(P.w.greaterThan(0.5), () => { // (pieces thrown away don't count)
+                            lo.assign(min(lo, P.xyz)); hi.assign(max(hi, P.xyz));
+                        });
                         If(held(base.add(i)), () => { anyHeld.assign(1); });
                     });
                     this.box.element(int(instanceIndex).mul(2)).assign(vec4(lo, anyHeld));
@@ -542,8 +559,8 @@ export class Noodles {
         })().compute(N);
 
         // ---- the trash (js/project/utensils.js): what the fork/spoon holds
-        // is thrown away. A dead point takes its whole noodle with it (the
-        // next chain pass clears the rest, as for the napkin) ----
+        // is thrown away. A dead point takes its whole piece with it (the
+        // next chain pass clears the rest of that piece, as for the napkin) ----
         this.trashPass = Fn(() => {
             const idx = int(instanceIndex);
             If(this.hold.element(idx).w.greaterThan(0.5), () => {

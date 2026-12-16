@@ -88,6 +88,11 @@ export function addLabels(game, utensils) {
             display: none; align-items: center; justify-content: center;
             font: ${LABELS.nameSize}px/1.05 'Cossette Texte', Helvetica, Arial, sans-serif;
             text-transform: uppercase; text-align: center; color: #fff;
+            font-weight: 400; font-synthesis: none;
+            /* (on a Mac, light text on a dark background is drawn heavier
+               unless it's smoothed in grey: this matches the weight of the
+               Illustrator labels) */
+            -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
             pointer-events: none;
         }
         #tray button.tray-icon.hover .tray-name,

@@ -67,6 +67,7 @@ export const JELLO = {
     stick: 0.22,                  // tilt needed before a still jello starts sliding
     friction: 0.6,
     maxSpeed: 0.35,               // jello drags: it never slides faster than this
+    forkSpin: 1,                  // held by the fork off-centre, it swings round behind as you move (0 = never turns, 1 = trails like a stick pulled by one end)
     rim: 0.35,                    // how much the plate's raised rim holds jello in (0 = flat)
     // cutting / scooping
     spoonDepth: 0.06,             // the deepest the spoon digs into jello in one go
@@ -1040,7 +1041,18 @@ export class Jellos {
             // the fork lifts whatever piece it clicks, any size
             const p = this.findPiece(worldPoint);
             if (!p) return null;
+            // where the fork went in (the piece's own grid): it stays on the
+            // fork there, so the piece can swing round it. (The nearest bit
+            // of the piece, if the click was just beside it)
+            const [gx, gz] = this.toPiece(p, L.x, L.z);
+            let best = Infinity, grip = [p.cx, p.cz];
+            const f = p.foot ?? [];
+            for (let i = 0; i < f.length; i += 2) {
+                const d = Math.hypot(f[i] - gx, f[i + 1] - gz);
+                if (d < best) { best = d; grip = [f[i], f[i + 1]]; }
+            }
             this.lift(p);
+            p.grip = grip;
             return p;
         }
         const p = this.pieceAt(L.x, L.z);
@@ -1134,9 +1146,23 @@ export class Jellos {
     }
 
     // held in the fork/spoon: its middle follows the utensil
+    // (in the fork: the spot it went in stays on the fork. Moving pulls it
+    // by that spot, so the rest swings round behind, like a stick pulled by
+    // one end: off-centre = it turns, from the middle = it doesn't)
     hold(p, worldPoint) {
         const L = this.toLocal(worldPoint);
-        const [ox, oz] = this.fromPiece(p, p.cx, p.cz, 0, 0);
+        const [hx, hz] = p.grip ?? [p.cx, p.cz];
+        if (p.grip) {
+            const [gx, gz] = this.fromPiece(p, hx, hz), [mx, mz] = this.fromPiece(p, p.cx, p.cz);
+            const lx = mx - gx, lz = mz - gz; // fork -> middle
+            const vx = mx - L.x, vz = mz - L.z; // the middle, seen from where the fork is now
+            if (Math.hypot(lx, lz) > 1e-4 && Math.hypot(vx, vz) > 1e-4) {
+                const turn = Math.atan2(vz, vx) - Math.atan2(lz, lx);
+                // (a piece's rot turns it the other way round: fromPiece)
+                p.rot -= Math.atan2(Math.sin(turn), Math.cos(turn)) * JELLO.forkSpin;
+            }
+        }
+        const [ox, oz] = this.fromPiece(p, hx, hz, 0, 0);
         p.x = L.x - ox; p.z = L.z - oz;
         p.y = L.y - p.hmax * 0.3;
         if (p.rice) this.dirty = true; // its rice comes along
@@ -1147,7 +1173,10 @@ export class Jellos {
         p.held = false;
         p.order = nextOrder(); // (put down again: now it's the newest)
         let x, z;
-        if (worldPoint) { const L = this.toLocal(worldPoint); x = L.x; z = L.z; } else [x, z] = this.fromPiece(p, p.cx, p.cz);
+        // (held by the fork off-centre: its middle is where it was hanging,
+        // not the fork's spot, so it doesn't jump when it's put down)
+        if (worldPoint && !p.grip) { const L = this.toLocal(worldPoint); x = L.x; z = L.z; } else [x, z] = this.fromPiece(p, p.cx, p.cz);
+        p.grip = null;
         // put down off the plate: it drops onto the table there
         if (worldPoint && !this.onPlate(x, z)) {
             p.vx = p.vz = 0;

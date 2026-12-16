@@ -1449,6 +1449,7 @@ function addJellos(game, rest, guard, rice) {
     f.addBinding(JELLO, 'stick', { label: 'tilt to start sliding', min: 0, max: 0.5 });
     f.addBinding(JELLO, 'friction', { min: 0, max: 2 });
     f.addBinding(JELLO, 'maxSpeed', { label: 'top slide speed', min: 0.05, max: 1.5 });
+    f.addBinding(JELLO, 'forkSpin', { label: 'spins on fork', min: 0, max: 1 });
     f.addBinding(JELLO, 'rim', { label: 'rim holds jello', min: 0, max: 3 });
     f.addBinding(JELLO, 'slideOff', { label: 'can slide off plate' });
     f.addBinding(JELLO, 'spoonDepth', { label: 'spoon depth', min: 0.01, max: 0.2 });

@@ -732,6 +732,15 @@ export class Noodles {
     // drop one noodle at a world point (queued: one goes in per step, so
     // several dropped in the same frame all appear)
     spawn(x, y, z) {
+        // start above whatever's already there (the spot under the mouse can
+        // be the plate under rice: a noodle starting there would stay under
+        // the rice; one put down after it should land on it)
+        const g = this.guard;
+        if (g?.toLocal && g.grid) {
+            const L = new THREE.Vector3(x, y, z).applyMatrix4(g.toLocal.value);
+            const top = g.topAt(L.x, L.z, 0.15);
+            if (top > L.y) { L.y = top; L.applyMatrix4(g.toWorld.value); x = L.x; y = L.y; z = L.z; }
+        }
         this.queue = this.queue ?? [];
         this.queue.push([x, y, z]);
         this.active = true;

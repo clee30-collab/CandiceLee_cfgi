@@ -160,6 +160,12 @@ export class Rice {
         this.lift = new Float32Array(N * N);
         this.up = new Float32Array(N * N);
         this.upOrder = new Float64Array(N * N);
+        // rice put down over noodles: the rice under those noodles, and the
+        // rice's underside over them (above the plate; 0 = no noodles under
+        // rice here). The noodles there stay between the two (plateguard.js)
+        this.nUnder = new Float32Array(N * N);
+        this.nBottom = new Float32Array(N * N);
+        this.lowTmp = new Float32Array(N * N);
         this.jelloBottom = null;  // the jellos' undersides (js/project/jello.js)
         this.foodTops = null;     // () => the anchovies' / onions' top grids (plate-frame heights, 0 = none)
         this.noodles = null;      // () => the noodles' read-back positions
@@ -343,6 +349,7 @@ export class Rice {
         this.scoops.clear();
         this.others.fill(0);
         this.lift.fill(0); this.up.fill(0); this.upOrder.fill(0);
+        this.nUnder.fill(0); this.nBottom.fill(0);
         this.clean.fill(0);
         this.sauce.fill(0);
         this.uploadClean();
@@ -476,7 +483,14 @@ export class Rice {
             this.outline(L);
         }
         for (let i = 0; i < this.sum.length; i++) this.sum[i] = this.h[i] + Math.max(this.others[i], this.raised(i));
-        this.guard.setExtra(this.sum, this.h);
+        // what the noodles under rice rest on: the rice under them, not its
+        // top (rice spooned away down to them: they're out again)
+        const low = this.lowTmp;
+        for (let i = 0; i < low.length; i++) {
+            if (this.nBottom[i] > 0 && this.h[i] < this.nBottom[i] + 0.004) { this.nBottom[i] = 0; this.nUnder[i] = 0; }
+            low[i] = this.nBottom[i] > 0 ? Math.min(this.h[i], this.nUnder[i]) : this.h[i];
+        }
+        this.guard.setExtra(this.sum, low);
         this.sendBottom();
         if (this.peaBase) {
             const m = this.game.peas.heightMap.value.array;
@@ -554,7 +568,8 @@ export class Rice {
         const jb = this.jelloBottom;
         for (let i = 0; i < b.length; i++) {
             const r = this.up[i] > 0.0005 ? plate[i] + this.h[i] + 0.001 : 0;
-            b[i] = Math.max(jb ? jb[i] : 0, r);
+            const n = this.nBottom[i] > 0 ? plate[i] + this.nBottom[i] : 0; // (rice over noodles)
+            b[i] = Math.max(jb ? jb[i] : 0, r, n);
         }
         this.guard.setBottom(b);
     }
@@ -654,6 +669,10 @@ export class Rice {
         const onJello = this.topping?.addRice(spot.x, spot.z, reach, domeAt) ?? false;
         // the part that lands on other food lies on top of it (a second layer)
         const order = nextOrder(); // (keeps the order of what's put down)
+        // how high the food already there (noodles, anchovies, onions)
+        // reaches above the rice: the scoop builds up over it, so it's
+        // covered (food put down before the rice stays under it)
+        const over = this.foodLift(spot, reach);
         this.each(spot, reach, (i) => {
             const x = (i % N) * CELL - HALF, z = Math.floor(i / N) * CELL - HALF;
             if (onJello && this.topping.covers(x, z)) { if (domeAt(x, z) > 0) this.sauce[i * 4 + 3] = 0; return; }
@@ -662,7 +681,15 @@ export class Rice {
             this.sauce[i * 4 + 3] = 0; // fresh rice: no sauce on it
             // the scoop is added onto the rice there (smooth domes added
             // together stay smooth and round)
-            const T = this.h[i] + this.raised(i) + h;
+            // (over food: the rice lies on the food's top, eased in toward
+            // the scoop's edge so it drapes off it instead of a cliff)
+            const under = (over[i] || 0) * Math.min(1, h / (height * 0.35));
+            const T = this.h[i] + this.raised(i) + under + h;
+            if (under > 0.002 && !(this.nBottom[i] > 0)) {
+                // noodles (or fish) under this rice: they stay under it
+                this.nUnder[i] = this.h[i] + this.raised(i);
+                this.nBottom[i] = this.nUnder[i] + under;
+            }
             // all of it is one layer of rice on the plate: it fills in round
             // and over any food there (food lies on top of the rice from
             // then on). Rice that was lying on food merges in. (Rice on a

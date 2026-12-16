@@ -571,6 +571,7 @@ export class Anchovies {
 
     reset(plate = this.game.plate) {
         this.pieces.length = 0;
+        this.noodleFloor?.clear();
         this.mesh.count = 0;
         this.mesh.removeFromParent();
         if (plate?.tilt) plate.tilt.add(this.mesh);
@@ -591,7 +592,9 @@ export class Anchovies {
         const jello = order && this.jellos ? this.jellos.topBefore(x, z, order) : 0;
         const rice = order ? this.rice.raisedBefore(i, order) : 0; // (rice put on food before it)
         // (only the rice put down before it: rice put down later covers it)
-        return this.guard.plateGrid[i] + this.rice.hBefore(i, order) + Math.max(jello, rice);
+        const ground = this.guard.plateGrid[i] + this.rice.hBefore(i, order) + Math.max(jello, rice);
+        // on top of the noodles that were there when it was put down (js/project/noodlefloor.js)
+        return Math.max(ground, this.noodleFloor?.at(order, x, z, 0.01) ?? -Infinity);
     }
     onPlate(x, z) {
         const i = this.gridIndex(x, z);

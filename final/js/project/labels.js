@@ -58,7 +58,7 @@ export const LABELS = {
     // middle (the gap is rows 30-72 of the 2x file: 15-36 px on screen)
     trashHot: { x: 66, y: 25.75 },
     nameSize: 15,       // px, the names on the tray buttons
-    foodTextGap: 22,    // px from the bottom of a food's name (its capitals) down to the "click & place" lettering
+    foodTextGap: 19,    // px from the bottom of a food's name (its capitals) down to the "click & place" lettering
 };
 
 const FILES = ['choosedish', 'textforfood', 'servewithouttext', 'servebuttonwithtext', 'spoon', 'fork', 'knife', 'napkin', 'trash'];

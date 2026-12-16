@@ -8,6 +8,7 @@
 // ------------------------------------------------------------------
 import { PLATTER, buildPlatter } from './platter.js';
 import { addLabels } from './labels.js';
+import { NoodleFloor } from './noodlefloor.js';
 import { PAPER, PLASTIC, buildPaperPlate, refreshPaperTextures } from './paperplate.js';
 import { BOWL, buildBowl, updateGlaze } from './bowl.js';
 import { NOODLES, Noodles } from './noodles.js';
@@ -121,6 +122,10 @@ export function start(game) {
     addLabels(game, utensils); // the Illustrator text labels and their hovers (js/project/labels.js)
     hideLoading(); // the white "loading" screen goes once all of this is on screen
     utensils.onions.jellos = utensils.jellos; // (onions lie on jellos put down before them)
+    // anchovies and onions put down after the noodles lie on top of them
+    const noodleFloor = new NoodleFloor(guard, () => noodles.cpu);
+    utensils.anchovies.noodleFloor = noodleFloor;
+    utensils.onions.noodleFloor = noodleFloor;
     // rice put down on these lies on top of them
     utensils.rice.foodTops = () => [utensils.anchovies.tops, utensils.onions.tops];
     utensils.rice.noodles = () => noodles.cpu;
@@ -257,8 +262,19 @@ export const PESTO = {
     clump: 0.652,
     nut: "#efe7cc",
     spacing: 0.328,
-    taper: 0.667,
-    speedThin: 0.5,
+    // (the stroke's size: SAUCE_SIZE below)
+};
+
+// how big a sauce stroke is, as a part of the brush size (all sauces).
+// A stroke starts small and grows the longer you keep moving slowly (like
+// squeezing the bottle for longer); moving fast keeps it thin, and it
+// shrinks back quickly if you speed up
+export const SAUCE_SIZE = {
+    start: 0.3,      // the first dab of a stroke (was 0.667)
+    max: 1.25,       // as big as it gets, moving slowly (1 = the old full size)
+    grow: 0.9,       // seconds to grow most of the way, moving slowly
+    shrink: 0.12,    // seconds to shrink back, moving fast
+    speedThin: 0.6,  // how much speed holds it back (0 = speed doesn't matter)
 };
 
 function addSauceLook(game) {
@@ -519,25 +535,33 @@ function addSauceLook(game) {
     // a slow one (like pen pressure), and holding still doesn't keep
     // pouring. Ketchup / mustard also get thinner (less piled up) where the
     // stroke is thin. (Wiping is unchanged.)
-    const stroke = { len: 0, last: null };
+    const stroke = { size: SAUCE_SIZE.start, last: null, t: 0 };
     const line = sauce.line.bind(sauce);
     sauce.line = (a, b, opts) => {
         if (opts.mode !== 'paint') { stroke.last = null; return line(a, b, opts); }
         const pesto = isPesto(opts);
         const fresh = !stroke.last || stroke.last.x !== a.x || stroke.last.y !== a.y;
-        if (fresh) stroke.len = 0;
+        const now = performance.now() / 1000;
+        if (fresh) { stroke.size = SAUCE_SIZE.start; stroke.t = now; }
         stroke.last = { x: b.x, y: b.y };
         const d = Math.hypot(b.x - a.x, b.y - a.y);
-        if (!fresh && d < 1e-6) return; // holding still: no more oil
+        if (!fresh && d < 1e-6) { stroke.t = now; return; } // holding still: no more sauce (and no growing)
+        // the size heads for a goal set by the speed: big when slow, small
+        // when fast. It grows toward it slowly and shrinks toward it fast
+        const dt = Math.min(0.1, Math.max(0, now - stroke.t));
+        stroke.t = now;
         const speed = d / opts.radius; // brush widths moved this frame
-        const thin = 1 / (1 + speed * PESTO.speedThin);
+        const goal = SAUCE_SIZE.max / (1 + speed * SAUCE_SIZE.speedThin);
+        const from = stroke.size;
+        if (!fresh) {
+            const tc = goal > from ? SAUCE_SIZE.grow : SAUCE_SIZE.shrink;
+            stroke.size = from + (goal - from) * (1 - Math.exp(-dt * 2.3 / tc)); // (2.3: "most of the way" = 90%)
+        }
         // (ketchup / mustard keep their own dab spacing: their colour mixing counts on it)
-        const steps = Math.max(1, Math.ceil(d / (opts.radius * (pesto ? PESTO.spacing : 0.3))));
+        const steps = Math.max(1, Math.ceil(d / (opts.radius * Math.max(0.15, Math.min(from, stroke.size)) * (pesto ? PESTO.spacing : 0.3))));
         for (let i = 1; i <= steps; i++) {
             const t = i / steps;
-            stroke.len += d / steps;
-            const taper = Math.min(1, PESTO.taper + (1 - PESTO.taper) * stroke.len / (opts.radius * 6));
-            const k = taper * thin, u = a.x + (b.x - a.x) * t, v = a.y + (b.y - a.y) * t;
+            const k = from + (stroke.size - from) * t, u = a.x + (b.x - a.x) * t, v = a.y + (b.y - a.y) * t;
             if (pesto) pestoDab(u, v, opts.radius * k, opts);
             else sauce.stamp(u, v, { ...opts, radius: opts.radius * k, thickness: (opts.thickness ?? 0.3) * k });
         }
@@ -561,8 +585,12 @@ function addSauceLook(game) {
     pf.addBinding(PESTO, 'clump', { label: 'clumps', min: 0, max: 1 });
     pf.addBinding(PESTO, 'nut', { label: 'nut colour' });
     pf.addBinding(PESTO, 'spacing', { label: 'stamp spacing', min: 0.1, max: 1.5 });
-    pf.addBinding(PESTO, 'taper', { label: 'start thickness (all sauces)', min: 0.1, max: 1 });
-    pf.addBinding(PESTO, 'speedThin', { label: 'thinner when fast (all sauces)', min: 0, max: 2 });
+    const sz = pane.kitchen.addFolder({ title: 'sauce stroke size (all sauces)', expanded: false });
+    sz.addBinding(SAUCE_SIZE, 'start', { label: 'first dab', min: 0.05, max: 1 });
+    sz.addBinding(SAUCE_SIZE, 'max', { label: 'biggest (slow)', min: 0.5, max: 2.5 });
+    sz.addBinding(SAUCE_SIZE, 'grow', { label: 'grow time (s)', min: 0.1, max: 4 });
+    sz.addBinding(SAUCE_SIZE, 'shrink', { label: 'shrink time (s)', min: 0.02, max: 1 });
+    sz.addBinding(SAUCE_SIZE, 'speedThin', { label: 'thinner when fast', min: 0, max: 3 });
     // pesto painted over food: the same oil + bits (js/project/foodsauce.js)
     const pestoFood = () => setPestoLook({ oil: PESTO.oilColor, green: params.sauce.colors.pesto, nut: PESTO.nut });
     pestoFood();

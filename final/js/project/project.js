@@ -7,6 +7,7 @@
 // the shared files (js/*.js), not here.
 // ------------------------------------------------------------------
 import { PLATTER, buildPlatter } from './platter.js';
+import { addLabels } from './labels.js';
 import { PAPER, PLASTIC, buildPaperPlate, refreshPaperTextures } from './paperplate.js';
 import { BOWL, buildBowl, updateGlaze } from './bowl.js';
 import { NOODLES, Noodles } from './noodles.js';
@@ -117,6 +118,7 @@ export function start(game) {
     utensils.anchovies.jellos = utensils.jellos; // (anchovies lie on jellos put down before them)
     utensils.onions = addGreenOnions(game, rest, guard, utensils.rice, utensils.jellos.fence);
     trayIcons(); // pictures instead of text on the plate and food buttons (after every button is set up)
+    addLabels(game, utensils); // the Illustrator text labels and their hovers (js/project/labels.js)
     hideLoading(); // the white "loading" screen goes once all of this is on screen
     utensils.onions.jellos = utensils.jellos; // (onions lie on jellos put down before them)
     // rice put down on these lies on top of them
@@ -1107,6 +1109,10 @@ const TRAY_ICONS = {
 };
 const OUTLINE = 3;    // px of white around the chosen plate
 const ICON_SIZE = 78; // px per button (two fill the tray's width)
+// how much bigger the pictures are drawn than their button (1 = fit inside
+// it). Grown from the middle, so the names stay centred on them; much past
+// 1.2 and neighbours start to touch
+const ICON_SCALE = 1.2;
 function trayIcons() {
     const style = document.createElement('style');
     const o = OUTLINE;
@@ -1128,6 +1134,7 @@ function trayIcons() {
             height: 100%;
             object-fit: contain;
             pointer-events: none;
+            transform: scale(${ICON_SCALE});
         }
         #tray button.tray-icon[aria-pressed="true"] { box-shadow: none; }
         #tray button.tray-icon[data-plate][aria-pressed="true"] img {
@@ -1137,6 +1144,13 @@ function trayIcons() {
         #tray button.tray-icon:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
     `;
     document.head.appendChild(style);
+    // pesto first, where peas were (and peas where pesto was)
+    const peas = document.querySelector('#tray [data-food="peas"]');
+    const pesto = document.querySelector('#tray [data-food="sauce"][data-color="pesto"]');
+    if (peas && pesto && peas.parentNode === pesto.parentNode) {
+        const mark = document.createComment('');
+        peas.replaceWith(mark); pesto.replaceWith(peas); mark.replaceWith(pesto);
+    }
     for (const [selector, file] of Object.entries(TRAY_ICONS)) {
         const btn = document.querySelector(selector);
         if (!btn) continue;
@@ -1193,8 +1207,9 @@ function addServe(game) {
     const enable = () => { if (btn.disabled && window.food?.plate) btn.disabled = false; };
     new MutationObserver(enable).observe(btn, { attributes: true, attributeFilter: ['disabled'] });
     enable();
-    // caught on the tray, before the mini game's own serve click
-    document.getElementById('tray').addEventListener('click', (e) => {
+    // caught before the mini game's own serve click (the button may sit
+    // outside the tray: js/project/labels.js)
+    window.addEventListener('click', (e) => {
         if (e.target !== btn) return;
         e.stopPropagation();
         if (!btn.disabled) savePlatePicture(game).catch((err) => console.warn('serve:', err));

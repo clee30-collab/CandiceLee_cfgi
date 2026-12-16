@@ -33,10 +33,16 @@
             justify-content: center;
             background: #fff;
             color: #111;
-            font: 14px/1 Helvetica, Arial, sans-serif;
-            letter-spacing: 0.04em;
+            overflow: hidden;
             transition: opacity 0.35s ease;
         }
+        /* the picture from Illustrator, shown at its artboard size (1 pt =
+           1 px), never scaled to the window: the lettering stays the same
+           size as in the file. Its artboard is 1470 x 956 pt, the size of
+           the screen; on a smaller window the white edges are cut off.
+           (The file is the export at 2x, so it's sharp on a retina screen:
+           width here = the file's width / 2.) */
+        #loading img { flex: none; width: 1470px; height: auto; user-select: none; }
         #loading.gone { opacity: 0; pointer-events: none; }
         .minigame-mode #loading { display: none !important; }
     </style>
@@ -63,7 +69,7 @@
     </script>
 </head>
 <body>
-    <div id="loading">loading</div>
+    <div id="loading"><img src="assets/project/screens/loading.png" alt="Play With Your Food: Candice Lee, Coding for Graphics &amp; Interfaces, Fall 2026" decoding="sync" fetchpriority="high"></div>
 
     <canvas id="stage"></canvas>
 

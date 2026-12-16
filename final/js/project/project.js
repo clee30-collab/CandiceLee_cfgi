@@ -1161,7 +1161,7 @@ function trayIcons() {
         btn.replaceChildren(img);
         btn.classList.add('tray-icon');
         btn.setAttribute('aria-label', label); // screen readers still hear the name
-        btn.title = label; // and it shows on hover
+        btn.removeAttribute('title'); // (no browser tooltip: the name shows on the logo itself, js/project/labels.js)
     }
 }
 

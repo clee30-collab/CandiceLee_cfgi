@@ -144,6 +144,7 @@ export function addLabels(game, utensils) {
         size(plain); size(over);
         serve.replaceChildren(plain, over);
         serve.setAttribute('aria-label', 'serve: saves your plate as a PNG file');
+        serve.removeAttribute('title'); // (no browser tooltip)
         serve.classList.add('label-serve');
         document.body.appendChild(serve); // (the tray is moved with a transform, which would carry it along)
     }

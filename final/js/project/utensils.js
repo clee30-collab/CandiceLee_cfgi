@@ -401,11 +401,8 @@ export class Utensils {
     atEdge(e) {
         const W = innerWidth, H = innerHeight;
         const m = Math.max(50, Math.min(W, H) * UTENSIL.trashEdge);
-        // (the tray covers the window's left edge: there, the zone starts
-        // at the tray's right side instead)
-        const tray = document.getElementById('tray')?.getBoundingClientRect();
-        const left = tray && tray.width && tray.left < 40 ? tray.right : 0;
-        const d = [[e.clientX - left, -1, 0], [W - e.clientX, 1, 0], [e.clientY, 0, -1], [H - e.clientY, 0, 1]];
+        // top, bottom and right only: no trash on the left side (the tray's side)
+        const d = [[W - e.clientX, 1, 0], [e.clientY, 0, -1], [H - e.clientY, 0, 1]];
         let best = null;
         for (const [dist, dx, dy] of d) if (dist >= 0 && dist <= m && (!best || dist < best[0])) best = [dist, dx, dy];
         return best && { dx: best[1], dy: best[2] };

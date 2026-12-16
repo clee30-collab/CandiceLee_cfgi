@@ -538,7 +538,7 @@ export class Anchovies {
         mat.metalnessNode = select(cap, float(0), mix(pr.r, this.u.photoMetal, onPhoto)).mul(float(1).sub(sl.amount)); // (sauce isn't metal)
         // the shine: a clear coat over the photo (not the cut face or sauce)
         mat.clearcoatNode = select(cap, float(0), this.u.gloss.mul(onPhoto)).mul(float(1).sub(sl.amount));
-        mat.clearcoatRoughnessNode = float(0.12);
+        mat.clearcoatRoughnessNode = float(0.3); // (0.12 mirrored the studio's ring lights as blown-out white streaks)
         // the scale edges are a touch rougher, so they catch the light differently
         mat.roughnessNode = sl.roughness;
         mat.opacityNode = select(cap, float(1), skin.a);

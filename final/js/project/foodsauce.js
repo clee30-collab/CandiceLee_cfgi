@@ -56,7 +56,7 @@ export function wipeCell(arr, i, a) {
 export const SAUCE_LOOK = {
     edgeIn: 0.12,     // where the sauce's edge starts and ends (crisp = close together)
     edgeOut: 0.45,
-    gloss: 0.2,       // roughness where there's sauce (low = wet and shiny)
+    gloss: 0.4,       // roughness where there's sauce (low = wet and shiny; 0.2 mirrored the studio's ring lights as blown-out white rings)
     rim: 0.22,        // how dark the thick line at the sauce's edge is
 };
 // sv: from smoothSauce ({ sv, pesto, at }: at = where on the food, in pesto-bit cells)
